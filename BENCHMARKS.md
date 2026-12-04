@@ -45,3 +45,19 @@ See "UI decision" in ARCHITECTURE.md for the table and caveats. Raw results came
 
 Release `quietcord.exe`: 12.2 MiB. Budget for the whole client is 60 MB idle with 5 servers; the CI gate
 is set to that. Not measured here: real READY payloads (larger), tray-minimised state, a GPU.
+
+## M3 (messaging), CI runner, provisional
+
+Two scenarios, same fake gateway (5 servers, 30 DMs), release build, window open. The first is identical to the M2 baseline
+and is the regression check; the second has a channel open with 50 messages loaded (including a 3 000-character hostile one).
+
+| Date | Label | WS MB | Private MB | Peak MB | CPU % | Ctx/s | Threads |
+|---|---|---|---|---|---|---|---|
+| 2026-12-04 | M3 idle, no channel open (M2-comparable) | 28.8 | 7.7 | 29.0 | 0.000 | 0.00 | 6 |
+| 2026-12-04 | M3 idle, channel open with 50 messages | 31.0 | 9.5 | 31.1 | 0.000 | 0.00 | 5 |
+
+vs M2: 28.5 MB -> 28.8 MB (+1%) with no channel; opening a channel costs ~2.2 MB working set. Release `quietcord.exe` 13.1 MB (M2: 12.2 MiB).
+New dependencies this milestone: none (only the `time` feature of tokio and two `windows-sys` features for local time and `ShellExecuteW`).
+
+Not measured: the composer focused (the platform's caret-blink timer wakes the UI ~2x/s while it is focused in an active window;
+the benchmark leaves it unfocused on purpose), a long scroll-back session, images (not implemented yet), a real GPU.
