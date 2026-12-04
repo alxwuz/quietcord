@@ -1,0 +1,33 @@
+name: ci
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --workspace
+      - name: Build release
+        run: cargo build --release --workspace && cargo build --release -p gateway --example fake_gateway
+      - name: Idle benchmark against fake gateway
+        shell: pwsh
+        run: |
+          $gw = Start-Process target\release\examples\fake_gateway.exe -PassThru -NoNewWindow
+          Start-Sleep 2
+          $env:QUIETCORD_GATEWAY = 'ws://127.0.0.1:9100'
+          $env:QUIETCORD_TOKEN = 'ci-fake-token'
+          $row = .\bench\bench.ps1 -Label "CI idle (fake gateway, 2 servers)" -SettleSeconds 15 -SampleSeconds 60
+          Stop-Process -Id $gw.Id
+          $hdr = "| Date | Label | WS MB | Private MB | Peak MB | CPU % | Ctx/s | Threads | READY |`n|---|---|---|---|---|---|---|---|---|"
+          "$hdr`n$row" | Tee-Object -FilePath bench.md | Add-Content $env:GITHUB_STEP_SUMMARY
+          "exe size: {0:N2} MB" -f ((Get-Item target\release\quietcord.exe).Length / 1MB) | Add-Content $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quietcord-windows
+          path: |
+            target/release/quietcord.exe
+            bench.md

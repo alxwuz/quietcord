@@ -126,7 +126,8 @@ async fn connect(tls: Arc<rustls::ClientConfig>) -> ExitCode {
     };
     let cfg = Config {
         token,
-        url: gateway::GATEWAY_URL.into(),
+        // Override lets the CI benchmark point at the local fake gateway.
+        url: std::env::var("QUIETCORD_GATEWAY").unwrap_or_else(|_| gateway::GATEWAY_URL.into()),
         connector: Some(Connector::Rustls(tls)),
     };
     let (tx, mut rx) = mpsc::channel(64);
