@@ -16,6 +16,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+      # Slint's font stack links fontconfig on Linux.
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libfontconfig1-dev
       - run: cargo test --workspace
 
   windows-bench:
