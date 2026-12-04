@@ -7,13 +7,14 @@
 //!   quietcord qr         log in by scanning a QR code with the Discord phone app
 //!   quietcord logout     delete the stored token
 
+mod store;
 mod token_store;
 
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use gateway::{Config, Connector, Event, Fatal};
-use model::ReadySummary;
+use model::guild::Ready;
 use qrcode::QrCode;
 use qrcode::render::unicode::Dense1x2;
 use rustls_platform_verifier::ConfigVerifierExt;
@@ -130,6 +131,7 @@ async fn connect(tls: Arc<rustls::ClientConfig>) -> ExitCode {
         url: std::env::var("QUIETCORD_GATEWAY").unwrap_or_else(|_| gateway::GATEWAY_URL.into()),
         connector: Some(Connector::Rustls(tls)),
     };
+    let mut store = store::Store::default();
     let (tx, mut rx) = mpsc::channel(64);
     let mut gw = tokio::spawn(gateway::run(cfg, tx));
     println!("Connecting…");
@@ -137,16 +139,27 @@ async fn connect(tls: Arc<rustls::ClientConfig>) -> ExitCode {
         tokio::select! {
             ev = rx.recv() => match ev {
                 Some(Event::Dispatch { t, d }) => match &*t {
-                    "READY" => match serde_json::from_str::<ReadySummary>(d.get()) {
-                        Ok(r) => {
-                            let name = r.user.global_name.as_deref().unwrap_or(&r.user.username);
-                            // The benchmark script waits for a line starting with READY.
-                            println!("READY: logged in as {name} ({}), {} servers", r.user.username, r.guilds.len());
+                    "READY" => {
+                        if let Ok(path) = std::env::var("QUIETCORD_DUMP_READY") {
+                            dump_ready(&path, d.get());
                         }
-                        Err(e) => println!("READY (unparsed: {e})"),
-                    },
+                        match serde_json::from_str::<Ready>(d.get()) {
+                            Ok(r) => {
+                                let name = r.user.global_name.clone().unwrap_or_else(|| r.user.username.clone());
+                                // The benchmark script waits for a line starting with READY.
+                                println!("READY: logged in as {name} ({}), {} servers", r.user.username, r.guilds.len());
+                                store.apply_ready(r);
+                                print_tree(&store);
+                            }
+                            Err(e) => println!("READY (unparsed: {e})"),
+                        }
+                    }
                     "RESUMED" => println!("RESUMED"),
-                    _ => {} // handled from milestone 2 on
+                    _ => {
+                        for diff in store.dispatch(&t, d.get()) {
+                            println!("{diff:?}");
+                        }
+                    }
                 },
                 Some(Event::Reconnecting { resume, delay }) => {
                     println!("Disconnected; {} in {:.1}s", if resume { "resuming" } else { "reconnecting" }, delay.as_secs_f32());
@@ -163,5 +176,58 @@ async fn connect(tls: Arc<rustls::ClientConfig>) -> ExitCode {
         }
         Ok(Err(Fatal(code))) => fail(&format!("gateway closed the session (code {code})")),
         _ => ExitCode::SUCCESS,
+    }
+}
+
+fn print_tree(store: &store::Store) {
+    let badge = |u: store::Unread| match (u.mentions, u.unread) {
+        (0, false) => String::new(),
+        (0, true) => " •".into(),
+        (n, _) => format!(" ({n})"),
+    };
+    for g in store.guilds() {
+        println!("{}{}", g.name(), badge(store.guild_unread(g.id)));
+        for (cat, chans) in store.visible_channels(g.id) {
+            if let Some(c) = cat {
+                println!("  v {}", c.title());
+            }
+            for c in chans {
+                println!("    {}{}", c.title(), badge(store.unread(c)));
+            }
+        }
+    }
+    println!("Direct messages");
+    for c in store.dms() {
+        println!("    {}{}", c.title(), badge(store.unread(c)));
+    }
+}
+
+/// Write READY to `path` for use as a test fixture, with credentials and contact details removed.
+/// Names and IDs of your servers and contacts remain: read the file before sharing it.
+fn dump_ready(path: &str, raw: &str) {
+    fn scrub(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(m) => {
+                m.retain(|k, _| {
+                    let k = k.to_ascii_lowercase();
+                    !(k.contains("token")
+                        || k.contains("email")
+                        || k.contains("phone")
+                        || k.contains("password")
+                        || k.contains("secret"))
+                });
+                m.values_mut().for_each(scrub);
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(scrub),
+            _ => {}
+        }
+    }
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return;
+    };
+    scrub(&mut v);
+    match std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default()) {
+        Ok(()) => println!("Scrubbed READY written to {path}"),
+        Err(e) => eprintln!("could not write {path}: {e}"),
     }
 }
