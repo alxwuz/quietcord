@@ -3,6 +3,7 @@
 //! measurement per message at startup/resize. `--scroll-test` self-scrolls for 5 s then idles;
 //! `--unfocused` leaves the RichEdit composer unfocused (no caret). Frames painted are printed on close.
 #![allow(clippy::missing_safety_doc)]
+#![windows_subsystem = "windows"] // no console window to cover the UI in screenshots; stdout still works when redirected
 
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
@@ -230,6 +231,7 @@ fn main() {
             .collect();
         let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("proto-win32"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 900, 700, None, None, Some(hi.into()), None).unwrap();
         let edit = CreateWindowExW(WS_EX_CLIENTEDGE, w!("RICHEDIT50W"), PCWSTR::null(), WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, Some(hwnd), None, Some(hi.into()), None).unwrap();
+        let _ = SetForegroundWindow(hwnd);
         if !args.iter().any(|a| a == "--unfocused") {
             let _ = SetFocus(Some(edit));
         }
