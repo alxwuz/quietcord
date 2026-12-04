@@ -1,0 +1,28 @@
+name: ui-bakeoff
+# Manual only: Slint's fat-LTO build is slow and Windows minutes bill at 2x.
+on: workflow_dispatch
+
+jobs:
+  proto:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        proto: [slint-ui, win32-ui]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: proto/${{ matrix.proto }}
+      - run: cargo build --release --manifest-path proto/${{ matrix.proto }}/Cargo.toml
+      - name: Measure
+        shell: pwsh
+        run: |
+          $name = if ('${{ matrix.proto }}' -eq 'slint-ui') { 'proto-slint' } else { 'proto-win32' }
+          .\bench\proto.ps1 -Exe "proto\${{ matrix.proto }}\target\release\$name.exe" -Name $name
+          Get-Content "out\$name.json" | Add-Content $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bakeoff-${{ matrix.proto }}
+          path: out/
