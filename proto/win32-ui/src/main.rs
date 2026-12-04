@@ -180,8 +180,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_NEW_MESSAGE => {
                 ST.with(|s| {
                     if let Some(s) = s.borrow_mut().as_mut() {
-                        s.msgs.push(("live".into(), utf16("new message")));
-                        s.relayout();
+                        // Append only: re-measuring all 10k rows per message costs ~0.1 s of CPU.
+                        let body = utf16("new message");
+                        let end = s.tops.last().copied().unwrap_or(0.0) + AUTHOR_H + s.body_height(&body) + PAD;
+                        s.msgs.push(("live".into(), body));
+                        s.tops.push(end);
                     }
                 });
                 redraw();

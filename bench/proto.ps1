@@ -32,9 +32,9 @@ function Shot([string]$file) {
 function Stop-Proto($h) {
     $null = $h.P.CloseMainWindow()
     if (-not $h.P.WaitForExit(10000)) { Stop-Process -Id $h.P.Id }
-    $frames = (Get-Content $h.Log | Select-String '^FRAMES: (\d+)').Matches.Groups[1].Value
+    $m = Get-Content $h.Log | Select-String '^FRAMES: (\d+)'
     Remove-Item $h.Log -ErrorAction SilentlyContinue
-    if ($frames) { [int]$frames } else { $null }
+    if ($m) { [int]$m.Matches[0].Groups[1].Value } else { $null }  # null: prototype has no frame counter
 }
 function Ctx($p, [int]$seconds) {
     $mine = { $_.Status -eq 0 -and $_.Path -like "*thread($($p.ProcessName)/*" }
