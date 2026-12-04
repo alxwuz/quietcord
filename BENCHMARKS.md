@@ -31,3 +31,8 @@ Notes: this is the baseline. It excludes real READY payloads (5 real servers wil
 on a shared CI VM, not a laptop. Release `quietcord.exe` (MSVC, static CRT): 3.0 MiB. CI gate: WS <= 12 MB and ctx/s <= 5.
 Earlier CI rows (2,728 / 4,892 ctx/s) were a benchmark bug (counter wildcard matched every process) and are discarded;
 on Linux the client does 0 context switches in 10 s of idle.
+
+## UI bake-off (milestone 2, CI runner, provisional)
+
+See "UI decision" in ARCHITECTURE.md for the table and caveats. Raw results came from
+`bench/proto.ps1` on 2026-12-04 (prototypes since deleted; Slint's became `crates/ui`).

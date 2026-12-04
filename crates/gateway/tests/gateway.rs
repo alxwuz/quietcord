@@ -192,7 +192,11 @@ async fn heartbeat_is_acked_and_carries_seq() {
     for _ in 0..4 {
         let hb = c.recv(true).await;
         assert_eq!(hb["op"], 1);
-        assert!(hb["d"].is_null() || hb["d"] == 1, "unexpected seq {}", hb["d"]);
+        assert!(
+            hb["d"].is_null() || hb["d"] == 1,
+            "unexpected seq {}",
+            hb["d"]
+        );
         seqs.push(hb["d"].as_u64());
         c.send(r#"{"op":11,"d":null}"#).await;
     }

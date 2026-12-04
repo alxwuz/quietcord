@@ -1,0 +1,139 @@
+import { ListView } from "std-widgets.slint";
+
+// Colors live here so M9's light/dark themes only touch this global.
+global Theme {
+    out property <color> rail: #1e1f22;
+    out property <color> side: #2b2d31;
+    out property <color> main: #313338;
+    out property <color> text: #dbdee1;
+    out property <color> muted: #949ba4;
+    out property <color> bright: #ffffff;
+    out property <color> accent: #5865f2;
+    out property <color> badge: #da373c;
+    out property <color> hover: #3f4147;
+}
+
+export struct GuildItem { name: string, initial: string, unread: bool, mentions: int, selected: bool }
+// kind: 0 category header, 1 text-like, 2 voice
+export struct ChannelItem { title: string, kind: int, unread: bool, mentions: int, selected: bool }
+
+component Badge inherits Rectangle {
+    in property <int> mentions;
+    visible: mentions > 0;
+    background: Theme.badge;
+    border-radius: 8px;
+    height: 16px;
+    min-width: 16px;
+    Text { text: root.mentions > 99 ? "99+" : root.mentions; color: Theme.bright; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+}
+
+component GuildButton inherits Rectangle {
+    in property <GuildItem> item;
+    callback clicked;
+    height: 48px;
+    width: 72px;
+    accessible-role: button;
+    accessible-label: item.name + (item.mentions > 0 ? ", " + item.mentions + " mentions" : item.unread ? ", unread" : "");
+    // unread pip on the left edge, like the official client
+    Rectangle { x: 0; width: 4px; height: item.unread || item.selected ? 20px : 0px; y: (parent.height - self.height) / 2; background: Theme.bright; border-radius: 2px; }
+    Rectangle {
+        width: 48px; height: 48px;
+        background: item.selected || ta.has-hover ? Theme.accent : Theme.main;
+        border-radius: item.selected || ta.has-hover ? 16px : 24px;
+        Text { text: item.initial; color: Theme.bright; font-size: 16px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+    }
+    Badge { x: 44px; y: 30px; mentions: item.mentions; }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+component ChannelButton inherits Rectangle {
+    in property <ChannelItem> item;
+    callback clicked;
+    height: 32px;
+    background: item.selected ? Theme.hover : ta.has-hover && item.kind != 0 ? Theme.hover : transparent;
+    border-radius: 4px;
+    accessible-role: button; // must be constant; headers are announced by label
+    accessible-label: (item.kind == 0 ? "Category " : "") + item.title + (item.mentions > 0 ? ", " + item.mentions + " mentions" : item.unread ? ", unread" : "");
+    HorizontalLayout {
+        padding-left: item.kind == 0 ? 6px : 12px;
+        padding-right: 8px;
+        spacing: 6px;
+        Text {
+            text: (item.kind == 1 ? "# " : item.kind == 2 ? "🔊 " : "") + item.title;
+            color: item.unread || item.mentions > 0 || item.selected ? Theme.bright : Theme.muted;
+            font-size: item.kind == 0 ? 11px : 14px;
+            font-weight: item.unread || item.kind == 0 ? 700 : 400;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Badge { mentions: item.mentions; y: (parent.height - self.height) / 2; }
+    }
+    ta := TouchArea { enabled: item.kind != 0; clicked => { root.clicked(); } }
+}
+
+export component MainWindow inherits Window {
+    title: "quietcord";
+    min-width: 640px;
+    preferred-width: 1000px;
+    preferred-height: 700px;
+    background: Theme.main;
+    default-font-family: "Segoe UI";
+
+    in property <[GuildItem]> guilds;
+    in property <[ChannelItem]> channels;
+    in property <string> side-title;
+    in property <string> status;
+    in property <bool> home-selected;
+    // index into `guilds`, or -1 for the DM home button
+    callback guild-clicked(int);
+    callback channel-clicked(int);
+
+    HorizontalLayout {
+        Rectangle {
+            width: 72px;
+            background: Theme.rail;
+            VerticalLayout {
+                padding-top: 8px;
+                spacing: 8px;
+                Rectangle {
+                    height: 48px;
+                    accessible-role: button;
+                    accessible-label: "Direct messages";
+                    Rectangle {
+                        width: 48px; height: 48px;
+                        background: root.home-selected || home.has-hover ? Theme.accent : Theme.main;
+                        border-radius: root.home-selected || home.has-hover ? 16px : 24px;
+                        Text { text: "DM"; color: Theme.bright; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                    home := TouchArea { clicked => { root.guild-clicked(-1); } }
+                }
+                ListView {
+                    for g[i] in root.guilds: GuildButton { item: g; clicked => { root.guild-clicked(i); } }
+                }
+            }
+        }
+        Rectangle {
+            width: 240px;
+            background: Theme.side;
+            VerticalLayout {
+                Rectangle {
+                    height: 48px;
+                    Text { x: 16px; text: root.side-title; color: Theme.bright; font-size: 15px; font-weight: 700; vertical-alignment: center; overflow: elide; width: parent.width - 32px; }
+                }
+                ListView {
+                    for c[i] in root.channels: ChannelButton { item: c; clicked => { root.channel-clicked(i); } }
+                }
+            }
+        }
+        Rectangle {
+            background: Theme.main;
+            Text {
+                text: root.status;
+                color: Theme.muted;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+    }
+}

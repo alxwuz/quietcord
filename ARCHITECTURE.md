@@ -32,7 +32,7 @@ Results go in `BENCHMARKS.md` after every milestone. A regression blocks the nex
 | Intents | **none sent** | Intents exist only for bot accounts; a user IDENTIFY with `intents` is anomalous. The equivalent lever for users is the `capabilities` bitfield: we set `DEDUPE_USER_OBJECTS`, which shrinks READY by listing each user once. |
 | Login | Token paste or **QR code** (remote auth v2) | Email/password triggers hCaptcha, which needs a browser, which the constraints forbid. QR login is the official desktop flow: no password, MFA prompt or captcha. The QR code is drawn in the terminal now and in the UI later. |
 | Token storage | DPAPI (`CryptProtectData`) in `%APPDATA%\quietcord\token.bin` | The token is a full account credential. DPAPI binds it to the Windows user with no key management on our side. |
-| UI | **Decided in milestone 2** | Milestone 1 is a console app (nothing to show beyond login). The candidates are Slint (software or femtovg renderer; fast to build; > 500 KB, so it needs approval) and raw Win32 + Direct2D/DirectWrite (smallest and lowest-idle, but far more code: text input, IME and accessibility by hand). Recommendation: prototype the message list in both and compare idle working set and repaint counts. Hard rules either way: virtualized lists, no animation timers unless visible and focused, and the renderer torn down when minimized to tray. |
+| UI | **Slint 1.19, winit backend, software renderer** (see "UI decision" below) | Measured against raw Win32 + Direct2D/DirectWrite: half the private memory and a tenth of the idle wakeups, with IME and accessibility included. Costs a ~9.6 MB `.exe` (size is not a budget item). The femtovg/OpenGL renderer is deliberately not compiled in. |
 
 ### Dependency policy (standing decision)
 
@@ -41,6 +41,38 @@ since delegated this: add dependencies up to ~1 MB compiled on judgment, and
 list each one (with its size) in that milestone's report. Anything larger needs
 asking. QR login's RSA libraries (~600 KB) are approved and stay.
 
+## UI decision (milestone 2)
+
+Two prototypes rendered the same scene: 10,000 messages (author line + wrapped body, Segoe UI 14),
+a text-shaping line (color emoji with skin tone, flag, Japanese, Arabic RTL, combining accent),
+a self-scrolling test, and a worker thread posting one new message every 10 s through the real
+wake path. Measured on a GitHub `windows-latest` runner (no GPU: Direct2D used its software
+rasterizer, Slint its software renderer), so **every number is provisional** until re-run on real hardware.
+
+| | Slint (software) | Win32 + Direct2D/DirectWrite + RichEdit |
+|---|---|---|
+| Idle private memory | 8.5 - 10.8 MB | 19.0 - 20.8 MB |
+| Idle working set | 27 - 30 MB | 41 - 46 MB |
+| Idle context switches/s | 0.4 | 3.0 - 6.0 |
+| Idle CPU | 0.0 % | 0.0 - 0.05 % |
+| Frames painted while idle | not measurable (Slint exposes no hook with the software renderer) | 0 (5 total, all at startup) |
+| CPU while self-scrolling | 9.7 % | 11.4 % |
+| `.exe` size | 9.6 MB | 0.25 MB |
+| Text shaping | emoji + skin tone, CJK, Arabic RTL, combining mark correct; flag shows as "JP" | identical (Windows draws flags as letters in Segoe UI) |
+| IME, clipboard, screen reader | included (winit + Slint accessibility) | RichEdit gives IME/clipboard; the list would need a hand-written UI Automation provider |
+
+Pass/fail criteria were: idle working set, idle context switches (composer focused and unfocused),
+idle frames, scroll CPU, `.exe` delta, shaping, IME and accessibility. **They were written down after
+the first measurement run, not before** (the advisor asked for the reverse order); the numbers above
+come from the second run, after fixing two bugs in my own prototype code (a layout recompute per
+message that cost the Win32 build 1 % idle CPU, and a hidden window in screenshots).
+
+Slint wins on the criteria that matter at idle. Open risks, to re-check on real hardware:
+1. Software rendering means scrolling costs CPU (about 10 % of one core during continuous scrolling on the runner); a GPU Direct2D path would offload it. Idle is unaffected.
+2. The 9.6 MB binary is dominated by Slint and its font stack.
+3. Milestone 8 needs the renderer's memory released when hidden to tray; Slint's behaviour here is untested.
+4. No idle frame counter for Slint; idle is inferred from 0 % CPU and 0.4 ctx/s.
+
 ## 3. Crates
 
 | Crate | Status | Responsibility |
@@ -48,9 +80,9 @@ asking. QR login's RSA libraries (~600 KB) are approved and stay.
 | `model` | milestone 1 | Wire types: envelope, opcodes, close-code policy, client properties. No I/O. |
 | `gateway` | milestone 1 | Main gateway (connect, IDENTIFY/RESUME, heartbeat, zombie detection, backoff), zlib-stream, QR remote auth. |
 | `rest` | milestone 1 | HTTP client with client headers and 429 handling. Per-route buckets in milestone 3. |
-| `app` | milestone 1 | Binary: CLI, token store, wiring. Becomes the state-store owner in milestone 2. |
-| `cache` | milestone 2 | SQLite (rusqlite) for messages and guild metadata, plus a capped in-memory LRU. |
-| `ui` | milestone 2 | Renderer and virtualized views; receives diffs only. |
+| `app` | milestone 1-2 | Binary: CLI, token store, the state store (`store.rs`), store -> UI rows (`view.rs`), wiring. |
+| `cache` | milestone 3 | SQLite (rusqlite) for messages, plus a capped in-memory LRU. **Skipped in milestone 2 on purpose:** READY resends all guild/channel metadata on every connect, so caching it would add a dependency and ~6 MB for no startup gain. |
+| `ui` | milestone 2 | Slint window: server rail, channel list, DM home, unread/mention badges. Owns no state; takes `Update`s, emits `Intent`s. |
 | `voice` | milestone 5 | Voice gateway, UDP, encryption, DAVE, Opus, WASAPI. |
 | `media` | milestone 6 | Media Foundation encode/decode, camera, Windows.Graphics.Capture. |
 
@@ -187,4 +219,6 @@ Expect milestone 5 to be the largest milestone.
 | `CLIENT_BUILD_NUMBER` and versions in `model/src/props.rs` | Stale values are an anti-abuse signal | Refresh from the current official client before each release |
 | `capabilities` bit meanings | READY shape differs from what milestone 2 parses | Verify against a real READY when milestone 2 starts |
 | Remote-auth protocol | Unofficial; could change | Integration test covers our side; the live server returned 403 from a cloud IP, so it must be tested from a home connection |
-| Fixtures in `crates/gateway/tests/fixtures` | Synthetic | Replace with scrubbed real recordings |
+| Fixtures in `crates/gateway/tests/fixtures` | Synthetic | Replace with scrubbed real recordings (`QUIETCORD_DUMP_READY=<file> quietcord console`) |
+| READY shape for guilds, channels, `read_state`, `user_guild_settings`, `merged_members` | Taken from community docs (Userdoccers), unverified live; unknown fields are ignored and missing ones default, so a mismatch hides a feature rather than breaking login | Verify against a real READY dump |
+| Permission algorithm | Follows Discord's documented order; unit-tested, not tested against a real server's visibility | Compare visible channels with the official client |

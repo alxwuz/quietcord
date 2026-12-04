@@ -12,6 +12,7 @@ param(
     [string]$Label = "idle",
     [int]$SettleSeconds = 30,
     [int]$SampleSeconds = 120,
+    [string]$Screenshot = '',
     [switch]$Append
 )
 $ErrorActionPreference = 'Stop'
@@ -28,6 +29,13 @@ try {
     }
     $ready = (Select-String -Path $log -Pattern '^READY').Line
     Start-Sleep -Seconds $SettleSeconds
+    if ($Screenshot) {
+        Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+        $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+        $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+        [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+        $bmp.Save($Screenshot); $bmp.Dispose()
+    }
 
     $p.Refresh(); $cpu0 = $p.TotalProcessorTime
     # Context switches/s of all quietcord threads, averaged over the window.
