@@ -213,11 +213,11 @@ async fn connect(
             }
             Some(d) = done.recv() => s.on_done(d),
             () = async {
-                match s.typing_deadline() {
+                match s.deadline() {
                     Some(t) => tokio::time::sleep_until(t).await,
                     None => std::future::pending().await,
                 }
-            } => s.on_typing_timer(),
+            } => s.on_timer(),
             ev = rx.recv() => match ev {
                 Some(Event::Dispatch { t, d }) => match &*t {
                     "READY" => {

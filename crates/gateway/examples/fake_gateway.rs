@@ -116,7 +116,11 @@ async fn http(mut s: TcpStream) {
     let head = String::from_utf8_lossy(&buf[..end]).to_string();
     let len = head
         .lines()
-        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+        })
         .unwrap_or(0);
     while buf.len() < end + len {
         match s.read(&mut chunk).await {
@@ -130,11 +134,16 @@ async fn http(mut s: TcpStream) {
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
     let json = match (method, segs.as_slice()) {
-        ("GET", ["api", "v9", "channels", ch, "messages"]) | ("GET", ["channels", ch, "messages"]) => {
-            let before = query.split('&').find_map(|kv| kv.strip_prefix("before=")).and_then(|v| v.parse().ok());
+        ("GET", ["api", "v9", "channels", ch, "messages"])
+        | ("GET", ["channels", ch, "messages"]) => {
+            let before = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("before="))
+                .and_then(|v| v.parse().ok());
             messages_json(ch, before)
         }
-        ("POST", ["api", "v9", "channels", ch, "messages"]) | ("POST", ["channels", ch, "messages"]) => {
+        ("POST", ["api", "v9", "channels", ch, "messages"])
+        | ("POST", ["channels", ch, "messages"]) => {
             let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
             serde_json::json!({"id": "500000000000009999", "channel_id": ch, "timestamp": "2026-12-04T16:00:00.000000+00:00",
                 "author": {"id": "100000000000000001", "username": "me"}, "content": v["content"], "nonce": v["nonce"]}).to_string()
@@ -163,7 +172,10 @@ async fn main() {
         tokio::spawn(async move {
             let mut head = [0u8; 1024];
             let n = s.peek(&mut head).await.unwrap_or(0);
-            if !String::from_utf8_lossy(&head[..n]).to_ascii_lowercase().contains("upgrade: websocket") {
+            if !String::from_utf8_lossy(&head[..n])
+                .to_ascii_lowercase()
+                .contains("upgrade: websocket")
+            {
                 return http(s).await;
             }
             let Ok(mut ws) = tokio_tungstenite::accept_async(s).await else {

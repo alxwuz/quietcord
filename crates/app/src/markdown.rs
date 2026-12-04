@@ -477,3 +477,22 @@ mod tests {
         assert_eq!(plain("**a**\n<b>"), "\\*\\*a\\*\\*\\\n\\<b\\>");
     }
 }
+
+#[cfg(test)]
+mod dump {
+    #[test]
+    #[ignore]
+    fn print_samples() {
+        let names = |k: super::Kind, id: u64| {
+            (k == super::Kind::User && id == 7).then(|| "Alice".to_string())
+        };
+        for s in [
+            "see https://example.com/a_b_c?x=1&y=2 now",
+            "hi <@7> and snake_case_word *it* **b**",
+            "[click](https://evil.example) end",
+            "a.b: c! (d)",
+        ] {
+            println!("IN : {s}\nOUT: {:?}", super::render(s, &names));
+        }
+    }
+}

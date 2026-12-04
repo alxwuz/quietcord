@@ -63,6 +63,8 @@ pub struct OpenChannel {
     pub has_older: bool,
     pub loaded: bool,
     pub loading_older: bool,
+    /// Older pages were loaded: do not trim the front, the user is reading there.
+    pub scrolled_back: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -517,6 +519,7 @@ impl Store {
             .collect();
         if before.is_some() {
             o.loading_older = false;
+            o.scrolled_back = true;
             o.has_older = full;
             fresh.retain(|e| !o.entries.iter().any(|x| x.msg.id == e.msg.id));
             let n = fresh.len();
@@ -693,7 +696,7 @@ impl Store {
             },
         );
         out.push(Diff::Messages(MsgDiff::Insert(at)));
-        while o.entries.len() > WINDOW {
+        while o.entries.len() > WINDOW && !o.scrolled_back {
             o.entries.remove(0);
             o.has_older = true;
             out.push(Diff::Messages(MsgDiff::Remove(0)));
@@ -1143,6 +1146,18 @@ mod tests {
             vec![Diff::Messages(MsgDiff::Prepend(49))]
         );
         assert_eq!(s.open_channel().unwrap().entries.len(), 99);
+        // after scrolling back, live messages must not trim the rows being read
+        for i in 0..(WINDOW as u64) {
+            s.dispatch(
+                "MESSAGE_CREATE",
+                &format!(
+                    r#"{{"id":"{}","channel_id":"11","author":{{"id":"5"}}}}"#,
+                    500 + i
+                ),
+            );
+        }
+        assert!(s.open_channel().unwrap().entries.len() > WINDOW);
+        assert_eq!(s.open_channel().unwrap().entries[0].msg.id, 2);
         // a page for a channel we left is dropped
         s.open(12, None);
         assert!(s.history(11, Some(2), vec![m(1, "z")]).is_empty());

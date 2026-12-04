@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
@@ -148,6 +149,8 @@ struct Ids {
     reply_to: Option<u64>,
     editing: Option<u64>,
     deleting: Option<u64>,
+    /// Scroll-to-top fires while a freshly opened list is still settling; ignore it until then.
+    older_after: Option<Instant>,
     messages: Option<Rc<VecModel<MessageItem>>>,
 }
 
@@ -208,6 +211,7 @@ fn apply_messages(w: &MainWindow, op: MsgOp) {
         let mut ids = ids.borrow_mut();
         match op {
             MsgOp::Reset(rows) => {
+                ids.older_after = Some(Instant::now() + Duration::from_millis(500));
                 ids.metas = rows.iter().map(meta).collect();
                 model.set_vec(rows.iter().map(item).collect::<Vec<_>>());
             }
@@ -259,7 +263,9 @@ fn apply(w: &MainWindow, u: Update) {
             }
             IDS.with(|i| i.borrow_mut().metas.clear());
             w.set_draft("".into());
-            w.invoke_focus_composer();
+            IDS.with(|i| {
+                i.borrow_mut().older_after = Some(Instant::now() + Duration::from_millis(500))
+            });
         }
         Update::Messages(op) => apply_messages(w, op),
         Update::Typing(t) => w.set_typing(t.into()),
@@ -389,7 +395,7 @@ fn wire(w: &MainWindow, on_intent: Rc<dyn Fn(Intent)>) {
             f(Intent::SelectGuild(id));
         }
     });
-    let f = on_intent.clone();
+    let (f, wk) = (on_intent.clone(), w.as_weak());
     w.on_channel_clicked(move |i| {
         if let Some(Some(id)) = IDS.with(|s| {
             usize::try_from(i)
@@ -397,6 +403,10 @@ fn wire(w: &MainWindow, on_intent: Rc<dyn Fn(Intent)>) {
                 .and_then(|i| s.borrow().channels.get(i).copied())
         }) {
             f(Intent::SelectChannel(id));
+            // Only on a user's click: a focused text input arms the platform's caret-blink timer.
+            if let Some(w) = wk.upgrade() {
+                w.invoke_focus_composer();
+            }
         }
     });
     let weak = w.as_weak();
@@ -499,7 +509,11 @@ fn wire(w: &MainWindow, on_intent: Rc<dyn Fn(Intent)>) {
         }
     });
     let f = on_intent.clone();
-    w.on_load_older(move || f(Intent::LoadOlder));
+    w.on_load_older(move || {
+        if IDS.with(|i| i.borrow().older_after.is_none_or(|t| Instant::now() >= t)) {
+            f(Intent::LoadOlder);
+        }
+    });
     let f = on_intent.clone();
     w.on_typing_edited(move || f(Intent::Typing));
     w.on_open_link(move |l| on_intent(Intent::OpenLink(l.to_string())));

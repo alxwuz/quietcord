@@ -169,6 +169,10 @@ Video call, added on top of idle:
 * **Lists** are Slint's virtualized `ListView`: only visible rows exist as widgets, and row heights are variable.
   The view sticks to the bottom only if it was at the bottom when a message arrived; loading older history
   keeps the former first row in view.
+* **Wake-ups.** Everything the state loop waits for is a deadline (`Session::deadline`: the earliest typing expiry or the
+  coalesced ack, at most one `ack` call per 2 s). The composer is focused only after the user clicks a channel, never programmatically:
+  a focused `TextInput` arms the platform's caret-blink timer (~2 wake-ups/s, measured in the headless harness), so the
+  idle benchmark runs unfocused and any focused-composer cost is recorded as its own row.
 * **Times** are converted to local time with `SystemTimeToTzSpecificLocalTime` (UTC off Windows).
 
 Deferred inside milestone 3 (tracked, not forgotten): image attachment/embed thumbnails (WIC decode

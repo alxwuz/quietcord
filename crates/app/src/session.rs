@@ -19,6 +19,8 @@ pub type Sink = Arc<dyn Fn(ui::Update) + Send + Sync>;
 const REACTION: &str = "👍";
 /// Discord shows "typing" for ~10 s; resend a little before it lapses, never more often.
 const TYPING_EVERY: Duration = Duration::from_secs(8);
+/// Messages arriving in the open channel are acknowledged in one call per this interval.
+const ACK_AFTER: Duration = Duration::from_secs(2);
 
 /// Result of a spawned REST call.
 pub enum Done {
@@ -44,6 +46,9 @@ pub struct Session {
     pub guild: Option<u64>,
     pub channel: Option<u64>,
     typing_sent: Option<Instant>,
+    /// Latest unread message of the open channel, acked once `ack_due` passes.
+    pending_ack: Option<(u64, u64)>,
+    ack_due: Option<Instant>,
     auto_open: Option<u64>,
 }
 
@@ -73,6 +78,8 @@ impl Session {
             guild: None,
             channel: None,
             typing_sent: None,
+            pending_ack: None,
+            ack_due: None,
             auto_open,
         };
         (s, rx)
@@ -108,7 +115,10 @@ impl Session {
                 self.open(c);
             }
         } else if let Some(c) = reopen {
-            self.open(c); // new session: the window is stale, fetch it again
+            // New session: fetch the window again, but keep the user's draft (no `Chat` update).
+            self.channel = Some(c);
+            self.store.open(c, self.guild);
+            self.fetch(c, None);
         } else {
             self.emit(ui::Update::Status("Select a channel.".into()));
         }
@@ -309,12 +319,16 @@ impl Session {
                     (m.id != 0 && m.author.id != self.store.me).then_some((o.id, m.id))
                 });
                 if let Some((c, id)) = from_other {
-                    let rest = self.rest.clone();
-                    self.spawn(async move { rest.ack(c, id).await });
+                    self.pending_ack = Some((c, id));
+                    self.ack_due
+                        .get_or_insert_with(|| Instant::now() + ACK_AFTER);
                 }
             }
         }
-        if !diffs.is_empty() {
+        if diffs
+            .iter()
+            .any(|d| !matches!(d, Diff::Messages(_) | Diff::Typing))
+        {
             self.refresh();
         }
         diffs
@@ -337,16 +351,29 @@ impl Session {
         }
     }
 
-    /// When the typing line next needs to change; the loop sleeps until then.
-    pub fn typing_deadline(&self) -> Option<tokio::time::Instant> {
-        self.store.typing_deadline().map(Into::into)
+    /// The next moment the loop must wake: a typing indicator lapsing or a coalesced ack falling due.
+    /// Both are plain deadlines, so an idle client sleeps until a real event.
+    pub fn deadline(&self) -> Option<tokio::time::Instant> {
+        [self.store.typing_deadline(), self.ack_due]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(Into::into)
     }
 
-    pub fn on_typing_timer(&mut self) {
-        if self.store.expire_typing(Instant::now()) {
+    pub fn on_timer(&mut self) {
+        let now = Instant::now();
+        if self.store.expire_typing(now) {
             self.emit(ui::Update::Typing(view::typing_text(
                 &self.store.typing_names(),
             )));
+        }
+        if self.ack_due.is_some_and(|t| t <= now) {
+            self.ack_due = None;
+            if let Some((c, id)) = self.pending_ack.take() {
+                let rest = self.rest.clone();
+                self.spawn(async move { rest.ack(c, id).await });
+            }
         }
     }
 }

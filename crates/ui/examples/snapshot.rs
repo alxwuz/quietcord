@@ -104,6 +104,20 @@ fn main() {
     failed.key = "n2".into();
     rows.push(sending);
     rows.push(failed);
+    // Literal output of app::markdown::render for these inputs (see `print_samples` there).
+    rows.push(row(20, "dave", r"see [https\:\/\/example\.com\/a\_b\_c\?x\=1\&y\=2](https://example.com/a_b_c?x=1&y=2) now"));
+    rows.push(row(
+        21,
+        "dave",
+        r"hi \@Alice and snake\_case\_word *it* **b** a\.b\: c\! \(d\)",
+    ));
+    rows.push(row(22, "dave", r"click (https\:\/\/evil\.example) end"));
+    if std::env::var("MANY").is_ok() {
+        for i in 0..60u64 {
+            rows.push(row(100 + i, "erin", &format!("filler message number {i}")));
+        }
+        rows.push(row(999, "zed", "THE LAST MESSAGE"));
+    }
     apply(&w, Update::Messages(MsgOp::Reset(rows)));
     apply(&w, Update::Typing("alice is typing…".into()));
     w.show().unwrap();
@@ -113,6 +127,23 @@ fn main() {
         win.draw_if_needed(|r| {
             r.render(&mut buf, width as usize);
         });
+    }
+    if std::env::var("INSERT").is_ok() {
+        let n = if std::env::var("MANY").is_ok() {
+            6 + 3 + 61
+        } else {
+            9
+        };
+        apply(
+            &w,
+            Update::Messages(MsgOp::Insert(n, row(1000, "zed", "NEW LAST MESSAGE"))),
+        );
+        for _ in 0..3 {
+            slint::platform::update_timers_and_animations();
+            win.draw_if_needed(|r| {
+                r.render(&mut buf, width as usize);
+            });
+        }
     }
     if let Some((x, y)) = hover {
         w.window().dispatch_event(WindowEvent::PointerMoved {
@@ -133,6 +164,10 @@ fn main() {
             r.render(&mut buf, width as usize);
         });
     }
+    println!(
+        "next timer in: {:?}",
+        slint::platform::duration_until_next_timer_update()
+    );
     let mut data = format!("P6\n{width} {height}\n255\n").into_bytes();
     for p in &buf {
         data.extend_from_slice(&[p.r, p.g, p.b]);
