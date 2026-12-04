@@ -33,10 +33,12 @@ try {
     # Context switches/s of all quietcord threads, averaged over the window.
     # This doubles as the sampling wait. Counter names are English-only.
     $n = [math]::Max(1, [int]($SampleSeconds / 5))
-    $cs = Get-Counter -Counter "\Thread($($p.ProcessName)/*)\Context Switches/sec" -SampleInterval 5 -MaxSamples $n -ErrorAction SilentlyContinue
-    # Threads that exit mid-sample report an invalid status; skip those samples.
-    $ok = @($cs.CounterSamples | Where-Object Status -eq 0)
-    $ctx = ($ok | Measure-Object CookedValue -Sum).Sum / $n
+    $cs = @(Get-Counter -Counter "\Thread($($p.ProcessName)/*)\Context Switches/sec" -SampleInterval 5 -MaxSamples ($n + 1) -ErrorAction SilentlyContinue)
+    # First sample is not a rate yet; threads that exit mid-sample report an invalid status.
+    $tot = @($cs | Select-Object -Skip 1 | ForEach-Object {
+        ($_.CounterSamples | Where-Object Status -eq 0 | Measure-Object CookedValue -Sum).Sum })
+    $ctx = if ($tot.Count) { ($tot | Sort-Object)[[int]($tot.Count / 2)] } else { -1 }  # median
+    $cs[-1].CounterSamples | ForEach-Object { Write-Host ("  {0} = {1:N1}/s" -f $_.InstanceName, $_.CookedValue) }
     $p.Refresh(); $cpu1 = $p.TotalProcessorTime
 
     $cpuPct = ($cpu1 - $cpu0).TotalSeconds / ($n * 5) * 100
