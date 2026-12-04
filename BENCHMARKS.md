@@ -36,3 +36,12 @@ on Linux the client does 0 context switches in 10 s of idle.
 
 See "UI decision" in ARCHITECTURE.md for the table and caveats. Raw results came from
 `bench/proto.ps1` on 2026-12-04 (prototypes since deleted; Slint's became `crates/ui`).
+
+## M2 baseline (CI runner, provisional): the real app, window open
+
+| Date | Label | WS MB | Private MB | Peak MB | CPU % | Ctx/s | Threads |
+|---|---|---|---|---|---|---|---|
+| 2026-12-04 | M2 idle, Slint window, fake gateway: 5 servers (~44 channels each), 30 DMs | 28.5 | 7.5 | 28.6 | 0.000 | 0.20 | 6 |
+
+Release `quietcord.exe`: 12.2 MiB. Budget for the whole client is 60 MB idle with 5 servers; the CI gate
+is set to that. Not measured here: real READY payloads (larger), tray-minimised state, a GPU.

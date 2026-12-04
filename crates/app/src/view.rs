@@ -31,7 +31,7 @@ pub fn channel_rows(s: &Store, guild: Option<u64>) -> (String, Vec<ChannelRow>) 
                 ChannelRow {
                     id: Some(c.id),
                     title: c.title(),
-                    kind: ui::ChannelKind::Text,
+                    kind: ui::ChannelKind::Dm,
                     unread: u.unread,
                     mentions: u.mentions,
                 }

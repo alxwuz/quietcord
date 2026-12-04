@@ -21,6 +21,7 @@ pub enum ChannelKind {
     Header,
     Text,
     Voice,
+    Dm,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +107,7 @@ fn apply(w: &MainWindow, u: Update) {
                         ChannelKind::Header => 0,
                         ChannelKind::Text => 1,
                         ChannelKind::Voice => 2,
+                        ChannelKind::Dm => 3,
                     },
                     unread: c.unread,
                     mentions: c.mentions as i32,

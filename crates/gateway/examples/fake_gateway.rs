@@ -64,7 +64,10 @@ async fn main() {
     let addr = std::env::args().nth(1).unwrap_or("127.0.0.1:9100".into());
     let l = TcpListener::bind(&addr).await.unwrap();
     println!("fake gateway on ws://{addr}");
-    let servers = std::env::args().nth(2).and_then(|n| n.parse().ok()).unwrap_or(5);
+    let servers = std::env::args()
+        .nth(2)
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(5);
     let ready = generated_ready(READY, servers).replace(
         "wss://gateway-us-east1-b.discord.gg",
         &format!("ws://{addr}"),

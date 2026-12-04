@@ -14,7 +14,7 @@ global Theme {
 }
 
 export struct GuildItem { name: string, initial: string, unread: bool, mentions: int, selected: bool }
-// kind: 0 category header, 1 text-like, 2 voice
+// kind: 0 category header, 1 text-like, 2 voice, 3 direct message
 export struct ChannelItem { title: string, kind: int, unread: bool, mentions: int, selected: bool }
 
 component Badge inherits Rectangle {
@@ -23,8 +23,17 @@ component Badge inherits Rectangle {
     background: Theme.badge;
     border-radius: 8px;
     height: 16px;
-    min-width: 16px;
-    Text { text: root.mentions > 99 ? "99+" : root.mentions; color: Theme.bright; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+    width: max(16px, label.preferred-width + 8px);
+    label := Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.mentions > 99 ? "99+" : "\{root.mentions}";
+        color: Theme.bright;
+        font-size: 11px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
 }
 
 component GuildButton inherits Rectangle {
@@ -59,14 +68,14 @@ component ChannelButton inherits Rectangle {
         padding-right: 8px;
         spacing: 6px;
         Text {
-            text: (item.kind == 1 ? "# " : item.kind == 2 ? "🔊 " : "") + item.title;
+            text: (item.kind == 1 ? "# " : item.kind == 2 ? "🔊 " : "") + item.title; // kind 3 (DM) has no prefix
             color: item.unread || item.mentions > 0 || item.selected ? Theme.bright : Theme.muted;
             font-size: item.kind == 0 ? 11px : 14px;
             font-weight: item.unread || item.kind == 0 ? 700 : 400;
             vertical-alignment: center;
             overflow: elide;
         }
-        Badge { mentions: item.mentions; y: (parent.height - self.height) / 2; }
+        VerticalLayout { alignment: center; Badge { mentions: item.mentions; } }
     }
     ta := TouchArea { enabled: item.kind != 0; clicked => { root.clicked(); } }
 }
