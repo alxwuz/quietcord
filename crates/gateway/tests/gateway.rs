@@ -186,11 +186,17 @@ async fn heartbeat_is_acked_and_carries_seq() {
     c.recv(false).await;
     c.send(&ready).await;
     next(&mut rx).await;
-    for _ in 0..3 {
+    // The first beat may predate READY (seq still null); the client must have caught up
+    // by the third beat, and a seq of anything but null/1 is wrong.
+    let mut seqs = vec![];
+    for _ in 0..4 {
         let hb = c.recv(true).await;
-        assert_eq!((hb["op"].as_u64(), hb["d"].as_u64()), (Some(1), Some(1)));
+        assert_eq!(hb["op"], 1);
+        assert!(hb["d"].is_null() || hb["d"] == 1, "unexpected seq {}", hb["d"]);
+        seqs.push(hb["d"].as_u64());
         c.send(r#"{"op":11,"d":null}"#).await;
     }
+    assert_eq!(&seqs[2..], [Some(1), Some(1)], "{seqs:?}");
     assert!(
         rx.try_recv().is_err(),
         "acked connection must not reconnect"
