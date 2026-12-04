@@ -1,7 +1,13 @@
 name: ci
 on:
   push:
+    paths-ignore: ['**.md']
   workflow_dispatch:
+
+# Windows minutes bill at 2x on private repos; drop superseded runs.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   windows:
@@ -25,9 +31,17 @@ jobs:
           $hdr = "| Date | Label | WS MB | Private MB | Peak MB | CPU % | Ctx/s | Threads | READY |`n|---|---|---|---|---|---|---|---|---|"
           "$hdr`n$row" | Tee-Object -FilePath bench.md | Add-Content $env:GITHUB_STEP_SUMMARY
           "exe size: {0:N2} MB" -f ((Get-Item target\release\quietcord.exe).Length / 1MB) | Add-Content $env:GITHUB_STEP_SUMMARY
+      - name: Regression gate
+        shell: pwsh
+        run: |
+          # M1 budget is 12 MB working set. Tighten ctx/s after the first baseline is recorded.
+          $b = Get-Content bench.json | ConvertFrom-Json
+          if ($b.ws_mb -gt 12) { throw ("working set {0:N1} MB exceeds the 12 MB M1 budget" -f $b.ws_mb) }
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: quietcord-windows
           path: |
             target/release/quietcord.exe
             bench.md
+            bench.json

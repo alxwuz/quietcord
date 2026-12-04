@@ -33,8 +33,10 @@ try {
     # Context switches/s of all quietcord threads, averaged over the window.
     # This doubles as the sampling wait. Counter names are English-only.
     $n = [math]::Max(1, [int]($SampleSeconds / 5))
-    $cs = Get-Counter -Counter "\Thread($($p.ProcessName)/*)\Context Switches/sec" -SampleInterval 5 -MaxSamples $n
-    $ctx = ($cs.CounterSamples | Measure-Object CookedValue -Sum).Sum / $n
+    $cs = Get-Counter -Counter "\Thread($($p.ProcessName)/*)\Context Switches/sec" -SampleInterval 5 -MaxSamples $n -ErrorAction SilentlyContinue
+    # Threads that exit mid-sample report an invalid status; skip those samples.
+    $ok = @($cs.CounterSamples | Where-Object Status -eq 0)
+    $ctx = ($ok | Measure-Object CookedValue -Sum).Sum / $n
     $p.Refresh(); $cpu1 = $p.TotalProcessorTime
 
     $cpuPct = ($cpu1 - $cpu0).TotalSeconds / ($n * 5) * 100
@@ -42,6 +44,8 @@ try {
         (Get-Date -Format 'yyyy-MM-dd'), $Label,
         ($p.WorkingSet64 / 1MB), ($p.PrivateMemorySize64 / 1MB), ($p.PeakWorkingSet64 / 1MB),
         $cpuPct, $ctx, $p.Threads.Count, ($ready -replace '^READY: ', '' -replace '\|', '/')
+    @{ ws_mb = $p.WorkingSet64 / 1MB; cpu_pct = $cpuPct; ctx_per_s = $ctx } |
+        ConvertTo-Json | Set-Content "$PSScriptRoot\..\bench.json"
     Write-Output $row
     if ($Append) { Add-Content -Path "$PSScriptRoot\..\BENCHMARKS.md" -Value $row }
 }

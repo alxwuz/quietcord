@@ -34,6 +34,13 @@ Results go in `BENCHMARKS.md` after every milestone. A regression blocks the nex
 | Token storage | DPAPI (`CryptProtectData`) in `%APPDATA%\quietcord\token.bin` | The token is a full account credential. DPAPI binds it to the Windows user with no key management on our side. |
 | UI | **Decided in milestone 2** | Milestone 1 is a console app (nothing to show beyond login). The candidates are Slint (software or femtovg renderer; fast to build; > 500 KB, so it needs approval) and raw Win32 + Direct2D/DirectWrite (smallest and lowest-idle, but far more code: text input, IME and accessibility by hand). Recommendation: prototype the message list in both and compare idle working set and repaint counts. Hard rules either way: virtualized lists, no animation timers unless visible and focused, and the renderer torn down when minimized to tray. |
 
+### Dependency policy (standing decision)
+
+The original rule was "ask before adding anything over ~500 KB". The owner has
+since delegated this: add dependencies up to ~1 MB compiled on judgment, and
+list each one (with its size) in that milestone's report. Anything larger needs
+asking. QR login's RSA libraries (~600 KB) are approved and stay.
+
 ## 3. Crates
 
 | Crate | Status | Responsibility |
