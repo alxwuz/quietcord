@@ -1,0 +1,20 @@
+[package]
+name = "quietcord"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+gateway = { version = "0.1.0", path = "../gateway" }
+model = { version = "0.1.0", path = "../model" }
+qrcode = { version = "0.15.0", default-features = false }
+rest = { version = "0.1.0", path = "../rest" }
+rpassword = "7.5.5"
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.7.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["raw_value"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "signal", "sync"] }
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Security_Cryptography", "Win32_Foundation"] }
