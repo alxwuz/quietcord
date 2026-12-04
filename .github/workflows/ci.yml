@@ -34,9 +34,10 @@ jobs:
       - name: Regression gate
         shell: pwsh
         run: |
-          # M1 budget is 12 MB working set. Tighten ctx/s after the first baseline is recorded.
+          # M1 budget: 12 MB working set. Idle baseline is 0 ctx/s (heartbeat every ~41 s); 5 leaves headroom for noise.
           $b = Get-Content bench.json | ConvertFrom-Json
           if ($b.ws_mb -gt 12) { throw ("working set {0:N1} MB exceeds the 12 MB M1 budget" -f $b.ws_mb) }
+          if ($b.ctx_per_s -lt 0 -or $b.ctx_per_s -gt 5) { throw ("idle context switches {0:N1}/s (limit 5, -1 = no valid sample)" -f $b.ctx_per_s) }
       - uses: actions/upload-artifact@v4
         if: always()
         with:

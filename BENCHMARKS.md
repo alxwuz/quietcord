@@ -25,4 +25,9 @@ Runtime (Windows, 5 servers):
 
 | Date | Label | WS MB | Private MB | Peak MB | CPU % | Ctx/s | Threads | Account |
 |---|---|---|---|---|---|---|---|---|
-| — | M1 idle | *pending: needs a Windows run; M1 budget ≤ 12 MB WS, CPU ≈ 0* | | | | | | |
+| 2026-12-04 | M1 idle, CI runner (GitHub windows-latest, MSVC, fake gateway, 2 synthetic servers) | 6.6 | 1.3 | 6.6 | 0.000 | 0.00 | 2 | CI |
+
+Notes: this is the baseline. It excludes real READY payloads (5 real servers will cost more) and was measured
+on a shared CI VM, not a laptop. Release `quietcord.exe` (MSVC, static CRT): 3.0 MiB. CI gate: WS <= 12 MB and ctx/s <= 5.
+Earlier CI rows (2,728 / 4,892 ctx/s) were a benchmark bug (counter wildcard matched every process) and are discarded;
+on Linux the client does 0 context switches in 10 s of idle.
