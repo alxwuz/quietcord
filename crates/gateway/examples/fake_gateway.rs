@@ -1,11 +1,13 @@
-//! Local stand-in for Discord's gateway (zlib-stream), used by the CI idle benchmark.
+//! Local stand-in for Discord's gateway (zlib-stream) and, on the same port, the REST message
+//! endpoints, used by the CI benchmark and screenshot.
 //! Usage: fake_gateway [addr [servers]]   (defaults: 127.0.0.1:9100, 5 servers)
 //! READY is the fixture with `guilds`/`private_channels`/`read_state` replaced by generated data
 //! (per server: 4 categories x 8 text + 2 voice channels; plus 30 DMs; some unread, some mentions).
 
 use flate2::{Compress, Compression, FlushCompress};
 use futures_util::{SinkExt, StreamExt};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
 
 const HELLO: &str = include_str!("../tests/fixtures/hello.json");
@@ -59,6 +61,89 @@ fn generated_ready(base: &str, servers: u32) -> String {
     v.to_string()
 }
 
+/// One page of channel history, newest first. Includes a hostile message, a rich one and plain ones.
+fn messages_json(channel: &str, before: Option<u64>) -> String {
+    use serde_json::{Value, json};
+    const BASE: u64 = 500_000_000_000_000_000;
+    let top = before.unwrap_or(BASE + 1000);
+    let msgs: Vec<Value> = (0..50u64)
+        .filter(|i| top > BASE + *i + 1)
+        .map(|i| {
+            let id = top - 1 - i;
+            let n = id - BASE;
+            let (author, mut content) = match n % 3 {
+                0 => ("alice", format!("message {n}: hello **bold** _it_ ~~del~~ `code` https://example.com/a_b_c")),
+                1 => ("bob", format!("message {n}: a longer one that wraps when the window is narrow, with enough words to need a second line at least")),
+                _ => ("carol", format!("message {n}")),
+            };
+            let mut m = json!({"id": id.to_string(), "channel_id": channel, "timestamp": format!("2026-12-04T15:{:02}:00.000000+00:00", n % 60),
+                "author": {"id": (400 + n % 3).to_string(), "username": author}});
+            if n == 997 {
+                // Hostile: link masking, mentions, unclosed markup, block syntax, raw HTML, a huge run.
+                content = format!("[click](https://evil.example) @everyone <@123> ||spoiler|| ```\ncode block\n``` **unclosed ***__ <font color=\"red\">x</font> ![img](https://x/y.png)\n# heading\n> quote\n{}", "a".repeat(3000));
+            }
+            if n == 995 {
+                m["attachments"] = json!([{"filename": "report.pdf", "size": 12_345, "url": "https://cdn.example/report.pdf", "content_type": "application/pdf"}]);
+                m["embeds"] = json!([{"title": "An embed title", "url": "https://example.com"}]);
+                m["reactions"] = json!([{"emoji": {"id": null, "name": "👍"}, "count": 2, "me": true}]);
+                m["type"] = 19.into();
+                m["referenced_message"] = json!({"id": (id - 1).to_string(), "channel_id": channel, "author": {"id": "400", "username": "alice"}, "content": "the message being replied to"});
+            }
+            m["content"] = content.into();
+            m
+        })
+        .collect();
+    Value::Array(msgs).to_string()
+}
+
+fn http_response(body: &str) -> Vec<u8> {
+    format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).into_bytes()
+}
+
+/// Minimal HTTP/1.1: one request per connection.
+async fn http(mut s: TcpStream) {
+    let mut buf = vec![];
+    let mut chunk = [0u8; 4096];
+    let end = loop {
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break p + 4;
+        }
+        match s.read(&mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..end]).to_string();
+    let len = head
+        .lines()
+        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+        .unwrap_or(0);
+    while buf.len() < end + len {
+        match s.read(&mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let body = String::from_utf8_lossy(&buf[end..end + len]).to_string();
+    let mut parts = head.lines().next().unwrap_or("").split_whitespace();
+    let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let json = match (method, segs.as_slice()) {
+        ("GET", ["api", "v9", "channels", ch, "messages"]) | ("GET", ["channels", ch, "messages"]) => {
+            let before = query.split('&').find_map(|kv| kv.strip_prefix("before=")).and_then(|v| v.parse().ok());
+            messages_json(ch, before)
+        }
+        ("POST", ["api", "v9", "channels", ch, "messages"]) | ("POST", ["channels", ch, "messages"]) => {
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            serde_json::json!({"id": "500000000000009999", "channel_id": ch, "timestamp": "2026-12-04T16:00:00.000000+00:00",
+                "author": {"id": "100000000000000001", "username": "me"}, "content": v["content"], "nonce": v["nonce"]}).to_string()
+        }
+        _ => "{}".into(),
+    };
+    let _ = s.write_all(&http_response(&json)).await;
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let addr = std::env::args().nth(1).unwrap_or("127.0.0.1:9100".into());
@@ -76,6 +161,11 @@ async fn main() {
         let (s, _) = l.accept().await.unwrap();
         let ready = ready.clone();
         tokio::spawn(async move {
+            let mut head = [0u8; 1024];
+            let n = s.peek(&mut head).await.unwrap_or(0);
+            if !String::from_utf8_lossy(&head[..n]).to_ascii_lowercase().contains("upgrade: websocket") {
+                return http(s).await;
+            }
             let Ok(mut ws) = tokio_tungstenite::accept_async(s).await else {
                 return;
             };

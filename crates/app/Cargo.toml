@@ -14,8 +14,8 @@ rustls = { version = "0.23.48", default-features = false, features = ["ring", "s
 rustls-platform-verifier = "0.7.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["raw_value"] }
-tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "signal", "sync"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "signal", "sync", "time"] }
 ui = { version = "0.1.0", path = "../ui" }
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.101.0", features = ["Win32_Security_Cryptography", "Win32_Foundation"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_Time", "Win32_System_SystemInformation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

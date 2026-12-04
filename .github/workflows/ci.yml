@@ -33,7 +33,9 @@ jobs:
           Start-Sleep 2
           $env:QUIETCORD_GATEWAY = 'ws://127.0.0.1:9100'
           $env:QUIETCORD_TOKEN = 'ci-fake-token'
-          $row = .\bench\bench.ps1 -Label "CI idle, window open (fake gateway, 5 servers, 30 DMs)" -Screenshot ui.png -SettleSeconds 15 -SampleSeconds 60
+          $env:QUIETCORD_API = 'http://127.0.0.1:9100'
+          $env:QUIETCORD_OPEN_CHANNEL = '200000000000000001'
+          $row = .\bench\bench.ps1 -Label "CI idle, channel open with 50 messages (fake gateway, 5 servers, 30 DMs)" -Screenshot ui.png -SettleSeconds 15 -SampleSeconds 60
           Stop-Process -Id $gw.Id
           $hdr = "| Date | Label | WS MB | Private MB | Peak MB | CPU % | Ctx/s | Threads | READY |`n|---|---|---|---|---|---|---|---|---|"
           "$hdr`n$row" | Tee-Object -FilePath bench.md | Add-Content $env:GITHUB_STEP_SUMMARY

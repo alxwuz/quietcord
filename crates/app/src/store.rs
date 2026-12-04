@@ -2,10 +2,12 @@
 //! Only the events it handles are parsed; everything else is ignored without a parse.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use model::guild::{
     Channel, ChannelKind, Guild, Permissions, Ready, compute_permissions, snowflake,
 };
+use model::message::{Attachment, Author as MsgAuthor, Embed, Emoji, Message, Reaction};
 use serde::Deserialize;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -17,6 +19,50 @@ pub enum Diff {
     Channels(Option<u64>),
     /// Unread/mention state of one channel changed.
     Unread(u64),
+    /// The open channel's messages changed.
+    Messages(MsgDiff),
+    /// Who is typing in the open channel changed.
+    Typing,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum MsgDiff {
+    Reset,
+    Insert(usize),
+    Set(usize),
+    Remove(usize),
+    /// `n` older messages were inserted at the front.
+    Prepend(usize),
+}
+
+/// Most messages kept for the open channel; older/newer ones are dropped when exceeded.
+pub const WINDOW: usize = 300;
+pub const PAGE: u8 = 50;
+const TYPING_TTL: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendState {
+    Sent,
+    Sending,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub msg: Message,
+    pub state: SendState,
+    /// Set for messages we sent until the server's copy replaces them.
+    pub nonce: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct OpenChannel {
+    pub id: u64,
+    pub guild: Option<u64>,
+    pub entries: Vec<Entry>, // ascending by id; unsent local messages at the end
+    pub has_older: bool,
+    pub loaded: bool,
+    pub loading_older: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -28,6 +74,7 @@ pub struct Unread {
 #[derive(Default)]
 pub struct Store {
     pub me: u64,
+    me_name: String,
     guilds: Vec<Guild>,
     my_roles: HashMap<u64, Vec<u64>>, // guild id -> my role ids
     dms: Vec<Channel>,
@@ -35,6 +82,10 @@ pub struct Store {
     mentions: HashMap<u64, u32>,
     muted_guilds: HashSet<u64>,
     muted_channels: HashSet<u64>,
+    open: Option<OpenChannel>,
+    /// user id -> (expires, name), open channel only
+    typing: HashMap<u64, (Instant, String)>,
+    local_seq: u64,
 }
 
 #[derive(Deserialize)]
@@ -58,6 +109,71 @@ struct Msg {
 struct Author {
     #[serde(deserialize_with = "snowflake")]
     id: u64,
+}
+
+#[derive(Deserialize)]
+struct Patch {
+    #[serde(deserialize_with = "snowflake")]
+    id: u64,
+    #[serde(deserialize_with = "snowflake")]
+    channel_id: u64,
+    content: Option<String>,
+    edited_timestamp: Option<String>,
+    embeds: Option<Vec<Embed>>,
+    attachments: Option<Vec<Attachment>>,
+}
+
+#[derive(Deserialize)]
+struct Deleted {
+    #[serde(deserialize_with = "snowflake")]
+    id: u64,
+    #[serde(deserialize_with = "snowflake")]
+    channel_id: u64,
+}
+
+#[derive(Deserialize)]
+struct DeletedBulk {
+    #[serde(deserialize_with = "ids")]
+    ids: Vec<u64>,
+    #[serde(deserialize_with = "snowflake")]
+    channel_id: u64,
+}
+
+fn ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u64>, D::Error> {
+    Ok(Vec::<String>::deserialize(d)?
+        .iter()
+        .filter_map(|s| s.parse().ok())
+        .collect())
+}
+
+#[derive(Deserialize)]
+struct ReactionEvent {
+    #[serde(deserialize_with = "snowflake")]
+    channel_id: u64,
+    #[serde(deserialize_with = "snowflake")]
+    message_id: u64,
+    #[serde(deserialize_with = "snowflake")]
+    user_id: u64,
+    #[serde(default)]
+    emoji: Emoji,
+}
+
+#[derive(Deserialize)]
+struct Typing {
+    #[serde(deserialize_with = "snowflake")]
+    channel_id: u64,
+    #[serde(deserialize_with = "snowflake")]
+    user_id: u64,
+    #[serde(default)]
+    member: Option<TypingMember>,
+}
+
+#[derive(Deserialize)]
+struct TypingMember {
+    #[serde(default)]
+    nick: Option<String>,
+    #[serde(default)]
+    user: Option<MsgAuthor>,
 }
 
 #[derive(Deserialize)]
@@ -92,6 +208,11 @@ impl Store {
     pub fn apply_ready(&mut self, r: Ready) -> Diff {
         *self = Store {
             me: r.user.id.parse().unwrap_or(0),
+            me_name: r
+                .user
+                .global_name
+                .clone()
+                .unwrap_or(r.user.username.clone()),
             ..Default::default()
         };
         for (i, g) in r.guilds.iter().enumerate() {
@@ -133,8 +254,31 @@ impl Store {
     /// Handle one dispatch. Unknown events return nothing.
     pub fn dispatch(&mut self, t: &str, d: &str) -> Vec<Diff> {
         match t {
-            "MESSAGE_CREATE" => serde_json::from_str::<Msg>(d)
-                .map(|m| self.message(m))
+            "MESSAGE_CREATE" => {
+                let mut out = serde_json::from_str::<Msg>(d)
+                    .map(|m| self.message(m))
+                    .unwrap_or_default();
+                if let Ok(m) = serde_json::from_str::<Message>(d) {
+                    out.extend(self.window_create(m));
+                }
+                out
+            }
+            "MESSAGE_UPDATE" => serde_json::from_str::<Patch>(d)
+                .map(|p| self.window_update(p))
+                .unwrap_or_default(),
+            "MESSAGE_DELETE" => serde_json::from_str::<Deleted>(d)
+                .map(|x| self.window_delete(x.channel_id, &[x.id]))
+                .unwrap_or_default(),
+            "MESSAGE_DELETE_BULK" => serde_json::from_str::<DeletedBulk>(d)
+                .map(|x| self.window_delete(x.channel_id, &x.ids))
+                .unwrap_or_default(),
+            "MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_REMOVE" => {
+                serde_json::from_str::<ReactionEvent>(d)
+                    .map(|r| self.window_reaction(r, t.ends_with("ADD")))
+                    .unwrap_or_default()
+            }
+            "TYPING_START" => serde_json::from_str::<Typing>(d)
+                .map(|t| self.typing_start(t))
                 .unwrap_or_default(),
             "MESSAGE_ACK" => serde_json::from_str::<Ack>(d)
                 .map(|a| {
@@ -302,6 +446,374 @@ impl Store {
             }
         }
         total
+    }
+}
+
+/// Message window of the open channel, sends and typing. Only one channel is held in memory.
+impl Store {
+    pub fn channel(&self, guild: Option<u64>, id: u64) -> Option<&Channel> {
+        match guild {
+            Some(g) => self
+                .guilds
+                .iter()
+                .find(|x| x.id == g)?
+                .channels
+                .iter()
+                .find(|c| c.id == id),
+            None => self.dms.iter().find(|c| c.id == id),
+        }
+    }
+
+    /// The guild a channel belongs to (`Some(None)` for a DM), if the channel is known.
+    pub fn guild_of(&self, id: u64) -> Option<Option<u64>> {
+        if self.dms.iter().any(|c| c.id == id) {
+            return Some(None);
+        }
+        self.guilds
+            .iter()
+            .find(|g| g.channels.iter().any(|c| c.id == id))
+            .map(|g| Some(g.id))
+    }
+
+    pub fn role_name(&self, guild: u64, id: u64) -> Option<&str> {
+        let g = self.guilds.iter().find(|g| g.id == guild)?;
+        g.roles.iter().find(|r| r.id == id).map(|r| r.name.as_str())
+    }
+
+    pub fn open_channel(&self) -> Option<&OpenChannel> {
+        self.open.as_ref()
+    }
+
+    /// Start showing `id`; the previous window is dropped (it is re-fetched on reopen).
+    pub fn open(&mut self, id: u64, guild: Option<u64>) -> Diff {
+        self.open = Some(OpenChannel {
+            id,
+            guild,
+            ..Default::default()
+        });
+        self.typing.clear();
+        Diff::Messages(MsgDiff::Reset)
+    }
+
+    pub fn close(&mut self) {
+        self.open = None;
+        self.typing.clear();
+    }
+
+    /// A REST page (newest first). `before` is the request's cursor: `None` for the initial load.
+    pub fn history(&mut self, channel: u64, before: Option<u64>, page: Vec<Message>) -> Vec<Diff> {
+        let Some(o) = self.open.as_mut().filter(|o| o.id == channel) else {
+            return vec![]; // user moved on while the request was in flight
+        };
+        let full = page.len() >= PAGE as usize;
+        let mut fresh: Vec<Entry> = page
+            .into_iter()
+            .rev()
+            .map(|msg| Entry {
+                msg,
+                state: SendState::Sent,
+                nonce: None,
+            })
+            .collect();
+        if before.is_some() {
+            o.loading_older = false;
+            o.has_older = full;
+            fresh.retain(|e| !o.entries.iter().any(|x| x.msg.id == e.msg.id));
+            let n = fresh.len();
+            fresh.append(&mut o.entries);
+            o.entries = fresh;
+            vec![Diff::Messages(MsgDiff::Prepend(n))]
+        } else {
+            // Live messages and pending sends that arrived during the load are kept.
+            let live = std::mem::take(&mut o.entries);
+            for e in live {
+                if e.nonce.is_some() || !fresh.iter().any(|x| x.msg.id == e.msg.id) {
+                    fresh.push(e);
+                }
+            }
+            fresh.sort_by_key(|e| (e.nonce.is_some(), e.msg.id));
+            o.entries = fresh;
+            o.loaded = true;
+            o.has_older = full;
+            vec![Diff::Messages(MsgDiff::Reset)]
+        }
+    }
+
+    /// Mark an older-page request as started; `None` when there is nothing to load or one is running.
+    pub fn begin_older(&mut self) -> Option<(u64, u64)> {
+        let o = self.open.as_mut()?;
+        let first = o.entries.iter().find(|e| e.nonce.is_none())?.msg.id;
+        if !o.has_older || o.loading_older || !o.loaded {
+            return None;
+        }
+        o.loading_older = true;
+        Some((o.id, first))
+    }
+
+    /// Show our own message immediately. Returns its nonce for the REST call.
+    pub fn begin_send(
+        &mut self,
+        content: &str,
+        reply_to: Option<u64>,
+    ) -> Option<(String, Vec<Diff>)> {
+        let me = MsgAuthor {
+            id: self.me,
+            username: self.me_name.clone(),
+            global_name: None,
+            bot: false,
+        };
+        self.local_seq += 1;
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        // Same shape as a snowflake, unique per send.
+        let nonce = (((ms.saturating_sub(1_420_070_400_000)) << 22) | (self.local_seq & 0x3f_ffff))
+            .to_string();
+        let o = self.open.as_mut()?;
+        let referenced = reply_to
+            .and_then(|r| o.entries.iter().find(|e| e.msg.id == r))
+            .map(|e| Box::new(e.msg.clone()));
+        let msg = Message {
+            id: 0,
+            channel_id: o.id,
+            guild_id: o.guild,
+            author: me,
+            content: content.to_string(),
+            timestamp: String::new(),
+            edited_timestamp: None,
+            kind: if referenced.is_some() { 19 } else { 0 },
+            attachments: vec![],
+            embeds: vec![],
+            reactions: vec![],
+            mentions: vec![],
+            referenced_message: referenced,
+            nonce: Some(nonce.clone().into()),
+        };
+        o.entries.push(Entry {
+            msg,
+            state: SendState::Sending,
+            nonce: Some(nonce.clone()),
+        });
+        let idx = o.entries.len() - 1;
+        Some((nonce, vec![Diff::Messages(MsgDiff::Insert(idx))]))
+    }
+
+    /// The REST reply to a send: the server's copy replaces ours, or ours is marked failed.
+    pub fn send_done(
+        &mut self,
+        channel: u64,
+        nonce: &str,
+        result: Result<Message, ()>,
+    ) -> Vec<Diff> {
+        let Some(o) = self.open.as_mut().filter(|o| o.id == channel) else {
+            return vec![];
+        };
+        let Some(i) = o
+            .entries
+            .iter()
+            .position(|e| e.nonce.as_deref() == Some(nonce))
+        else {
+            return vec![]; // the gateway echo already replaced it
+        };
+        match result {
+            Ok(m) if o.entries.iter().any(|e| e.msg.id == m.id) => {
+                o.entries.remove(i);
+                vec![Diff::Messages(MsgDiff::Remove(i))]
+            }
+            Ok(m) => {
+                o.entries[i] = Entry {
+                    msg: m,
+                    state: SendState::Sent,
+                    nonce: None,
+                };
+                vec![Diff::Messages(MsgDiff::Set(i))]
+            }
+            Err(()) => {
+                o.entries[i].state = SendState::Failed;
+                vec![Diff::Messages(MsgDiff::Set(i))]
+            }
+        }
+    }
+
+    /// Drop a failed local message.
+    pub fn discard(&mut self, nonce: &str) -> Vec<Diff> {
+        let Some(o) = self.open.as_mut() else {
+            return vec![];
+        };
+        match o
+            .entries
+            .iter()
+            .position(|e| e.nonce.as_deref() == Some(nonce))
+        {
+            Some(i) => {
+                o.entries.remove(i);
+                vec![Diff::Messages(MsgDiff::Remove(i))]
+            }
+            None => vec![],
+        }
+    }
+
+    fn window_create(&mut self, m: Message) -> Vec<Diff> {
+        let Some(o) = self.open.as_mut().filter(|o| o.id == m.channel_id) else {
+            return vec![];
+        };
+        let mut out = vec![];
+        if self.typing.remove(&m.author.id).is_some() {
+            out.push(Diff::Typing);
+        }
+        if let Some(n) = m.nonce_str()
+            && let Some(i) = o
+                .entries
+                .iter()
+                .position(|e| e.nonce.as_deref() == Some(&n))
+        {
+            o.entries[i] = Entry {
+                msg: m,
+                state: SendState::Sent,
+                nonce: None,
+            };
+            out.push(Diff::Messages(MsgDiff::Set(i)));
+            return out;
+        }
+        if o.entries.iter().any(|e| e.msg.id == m.id) {
+            return out;
+        }
+        // Before any still-pending local sends so they stay last.
+        let at = o
+            .entries
+            .iter()
+            .position(|e| e.nonce.is_some())
+            .unwrap_or(o.entries.len());
+        o.entries.insert(
+            at,
+            Entry {
+                msg: m,
+                state: SendState::Sent,
+                nonce: None,
+            },
+        );
+        out.push(Diff::Messages(MsgDiff::Insert(at)));
+        while o.entries.len() > WINDOW {
+            o.entries.remove(0);
+            o.has_older = true;
+            out.push(Diff::Messages(MsgDiff::Remove(0)));
+        }
+        out
+    }
+
+    fn window_update(&mut self, p: Patch) -> Vec<Diff> {
+        let Some(i) = self.find(p.channel_id, p.id) else {
+            return vec![];
+        };
+        let m = &mut self.open.as_mut().unwrap().entries[i].msg;
+        if let Some(c) = p.content {
+            m.content = c;
+        }
+        if p.edited_timestamp.is_some() {
+            m.edited_timestamp = p.edited_timestamp;
+        }
+        if let Some(e) = p.embeds {
+            m.embeds = e;
+        }
+        if let Some(a) = p.attachments {
+            m.attachments = a;
+        }
+        vec![Diff::Messages(MsgDiff::Set(i))]
+    }
+
+    fn window_delete(&mut self, channel: u64, ids: &[u64]) -> Vec<Diff> {
+        let Some(o) = self.open.as_mut().filter(|o| o.id == channel) else {
+            return vec![];
+        };
+        let mut out = vec![];
+        for id in ids {
+            if let Some(i) = o.entries.iter().position(|e| e.msg.id == *id) {
+                o.entries.remove(i);
+                out.push(Diff::Messages(MsgDiff::Remove(i)));
+            }
+        }
+        out
+    }
+
+    fn window_reaction(&mut self, r: ReactionEvent, add: bool) -> Vec<Diff> {
+        let Some(i) = self.find(r.channel_id, r.message_id) else {
+            return vec![];
+        };
+        let mine = r.user_id == self.me;
+        let list = &mut self.open.as_mut().unwrap().entries[i].msg.reactions;
+        match list.iter().position(|x| x.emoji == r.emoji) {
+            Some(j) if add => {
+                list[j].count += 1;
+                list[j].me |= mine;
+            }
+            Some(j) => {
+                list[j].count = list[j].count.saturating_sub(1);
+                if mine {
+                    list[j].me = false;
+                }
+                if list[j].count == 0 {
+                    list.remove(j);
+                }
+            }
+            None if add => list.push(Reaction {
+                emoji: r.emoji,
+                count: 1,
+                me: mine,
+            }),
+            None => return vec![],
+        }
+        vec![Diff::Messages(MsgDiff::Set(i))]
+    }
+
+    fn find(&self, channel: u64, id: u64) -> Option<usize> {
+        let o = self.open.as_ref().filter(|o| o.id == channel)?;
+        o.entries.iter().position(|e| e.msg.id == id)
+    }
+
+    fn typing_start(&mut self, t: Typing) -> Vec<Diff> {
+        if t.user_id == self.me || self.open.as_ref().is_none_or(|o| o.id != t.channel_id) {
+            return vec![];
+        }
+        let name = t
+            .member
+            .as_ref()
+            .and_then(|m| {
+                m.nick
+                    .clone()
+                    .or_else(|| m.user.as_ref().map(|u| u.display_name().to_string()))
+            })
+            .filter(|n| !n.is_empty())
+            .or_else(|| {
+                let o = self.open.as_ref()?;
+                o.entries
+                    .iter()
+                    .find(|e| e.msg.author.id == t.user_id)
+                    .map(|e| e.msg.author.display_name().to_string())
+            })
+            .unwrap_or_else(|| "Someone".into());
+        let new = self
+            .typing
+            .insert(t.user_id, (Instant::now() + TYPING_TTL, name))
+            .is_none();
+        if new { vec![Diff::Typing] } else { vec![] }
+    }
+
+    /// When the earliest typing indicator lapses: the only timer the state task needs for typing.
+    pub fn typing_deadline(&self) -> Option<Instant> {
+        self.typing.values().map(|(t, _)| *t).min()
+    }
+
+    /// Drop lapsed indicators; true if the visible set changed.
+    pub fn expire_typing(&mut self, now: Instant) -> bool {
+        let n = self.typing.len();
+        self.typing.retain(|_, (t, _)| *t > now);
+        self.typing.len() != n
+    }
+
+    pub fn typing_names(&self) -> Vec<&str> {
+        let mut v: Vec<&str> = self.typing.values().map(|(_, n)| n.as_str()).collect();
+        v.sort_unstable();
+        v
     }
 }
 
@@ -474,5 +986,165 @@ mod tests {
         );
         assert!(s.guilds().is_empty());
         assert!(s.dispatch("TYPING_START", "{}").is_empty());
+    }
+
+    fn m(id: u64, content: &str) -> Message {
+        serde_json::from_str(&format!(
+            r#"{{"id":"{id}","channel_id":"11","guild_id":"100","author":{{"id":"5","username":"al"}},"content":"{content}"}}"#
+        ))
+        .unwrap()
+    }
+
+    fn texts(s: &Store) -> Vec<String> {
+        s.open_channel()
+            .unwrap()
+            .entries
+            .iter()
+            .map(|e| e.msg.content.clone())
+            .collect()
+    }
+
+    #[test]
+    fn window_history_send_echo_dedupes() {
+        let mut s = store();
+        s.open(11, Some(G));
+        // REST page is newest first; a live message arrives during the load.
+        s.dispatch("MESSAGE_CREATE", r#"{"id":"903","channel_id":"11","guild_id":"100","author":{"id":"5"},"content":"live"}"#);
+        s.history(11, None, vec![m(902, "b"), m(901, "a")]);
+        assert_eq!(texts(&s), ["a", "b", "live"]);
+        // send: shown once as Sending, gateway echo (nonce) replaces it, REST reply is then a no-op.
+        let (nonce, _) = s.begin_send("hello", None).unwrap();
+        assert_eq!(texts(&s).last().unwrap(), "hello");
+        let echo = format!(
+            r#"{{"id":"910","channel_id":"11","guild_id":"100","author":{{"id":"1"}},"content":"hello","nonce":"{nonce}"}}"#
+        );
+        s.dispatch("MESSAGE_CREATE", &echo);
+        s.send_done(11, &nonce, Ok(serde_json::from_str(&echo).unwrap()));
+        assert_eq!(texts(&s), ["a", "b", "live", "hello"]);
+        assert!(
+            s.open_channel()
+                .unwrap()
+                .entries
+                .iter()
+                .all(|e| e.state == SendState::Sent)
+        );
+        // REST reply first, echo second: still exactly once.
+        let (n2, _) = s.begin_send("again", None).unwrap();
+        let echo2 = format!(
+            r#"{{"id":"911","channel_id":"11","author":{{"id":"1"}},"content":"again","nonce":"{n2}"}}"#
+        );
+        s.send_done(11, &n2, Ok(serde_json::from_str(&echo2).unwrap()));
+        s.dispatch("MESSAGE_CREATE", &echo2);
+        assert_eq!(texts(&s).iter().filter(|t| *t == "again").count(), 1);
+        // failure is kept, and can be discarded
+        let (n3, _) = s.begin_send("oops", None).unwrap();
+        s.send_done(11, &n3, Err(()));
+        assert_eq!(
+            s.open_channel().unwrap().entries.last().unwrap().state,
+            SendState::Failed
+        );
+        s.discard(&n3);
+        assert!(!texts(&s).contains(&"oops".to_string()));
+    }
+
+    #[test]
+    fn window_edit_delete_reactions_typing_and_cap() {
+        let mut s = store();
+        s.open(11, Some(G));
+        s.history(11, None, vec![m(2, "b"), m(1, "a")]);
+        assert_eq!(
+            s.dispatch(
+                "MESSAGE_UPDATE",
+                r#"{"id":"1","channel_id":"11","content":"a2","edited_timestamp":"t"}"#
+            ),
+            vec![Diff::Messages(MsgDiff::Set(0))]
+        );
+        assert_eq!(texts(&s)[0], "a2");
+        // embed-only partial update leaves content alone
+        s.dispatch(
+            "MESSAGE_UPDATE",
+            r#"{"id":"1","channel_id":"11","embeds":[{"title":"t"}]}"#,
+        );
+        assert_eq!(texts(&s)[0], "a2");
+        let emoji = r#""emoji":{"id":null,"name":"👍"}"#;
+        s.dispatch(
+            "MESSAGE_REACTION_ADD",
+            &format!(r#"{{"channel_id":"11","message_id":"2","user_id":"1",{emoji}}}"#),
+        );
+        s.dispatch(
+            "MESSAGE_REACTION_ADD",
+            &format!(r#"{{"channel_id":"11","message_id":"2","user_id":"7",{emoji}}}"#),
+        );
+        let r = &s.open_channel().unwrap().entries[1].msg.reactions;
+        assert_eq!((r[0].count, r[0].me), (2, true));
+        s.dispatch(
+            "MESSAGE_REACTION_REMOVE",
+            &format!(r#"{{"channel_id":"11","message_id":"2","user_id":"1",{emoji}}}"#),
+        );
+        let r = &s.open_channel().unwrap().entries[1].msg.reactions;
+        assert_eq!((r[0].count, r[0].me), (1, false));
+        assert_eq!(
+            s.dispatch("MESSAGE_DELETE", r#"{"id":"1","channel_id":"11"}"#),
+            vec![Diff::Messages(MsgDiff::Remove(0))]
+        );
+        // other channels never touch the window
+        assert!(
+            s.dispatch("MESSAGE_DELETE", r#"{"id":"2","channel_id":"99"}"#)
+                .is_empty()
+        );
+        // typing: appears, is ignored for me, clears when that user posts, and expires
+        assert_eq!(
+            s.dispatch(
+                "TYPING_START",
+                r#"{"channel_id":"11","user_id":"5","member":{"nick":"Al"}}"#
+            ),
+            vec![Diff::Typing]
+        );
+        assert!(
+            s.dispatch("TYPING_START", r#"{"channel_id":"11","user_id":"1"}"#)
+                .is_empty()
+        );
+        assert_eq!(s.typing_names(), ["Al"]);
+        let d = s.typing_deadline().unwrap();
+        assert!(!s.expire_typing(d - Duration::from_secs(1)));
+        assert!(s.expire_typing(d + Duration::from_millis(1)));
+        s.dispatch("TYPING_START", r#"{"channel_id":"11","user_id":"5"}"#);
+        s.dispatch(
+            "MESSAGE_CREATE",
+            r#"{"id":"3","channel_id":"11","author":{"id":"5"},"content":"x"}"#,
+        );
+        assert!(s.typing_names().is_empty());
+        // window cap
+        for i in 0..(WINDOW as u64 + 20) {
+            s.dispatch(
+                "MESSAGE_CREATE",
+                &format!(
+                    r#"{{"id":"{}","channel_id":"11","author":{{"id":"5"}}}}"#,
+                    100 + i
+                ),
+            );
+        }
+        let o = s.open_channel().unwrap();
+        assert_eq!(o.entries.len(), WINDOW);
+        assert!(o.has_older);
+    }
+
+    #[test]
+    fn older_pages_prepend_without_duplicates() {
+        let mut s = store();
+        s.open(11, Some(G));
+        let page: Vec<Message> = (51..=100).rev().map(|i| m(i, "x")).collect();
+        s.history(11, None, page);
+        assert_eq!(s.begin_older(), Some((11, 51)));
+        assert_eq!(s.begin_older(), None); // one in flight at a time
+        let older: Vec<Message> = (2..=51).rev().map(|i| m(i, "o")).collect();
+        assert_eq!(
+            s.history(11, Some(51), older),
+            vec![Diff::Messages(MsgDiff::Prepend(49))]
+        );
+        assert_eq!(s.open_channel().unwrap().entries.len(), 99);
+        // a page for a channel we left is dropped
+        s.open(12, None);
+        assert!(s.history(11, Some(2), vec![m(1, "z")]).is_empty());
     }
 }

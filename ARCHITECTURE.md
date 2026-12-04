@@ -79,10 +79,10 @@ Slint wins on the criteria that matter at idle. Open risks, to re-check on real 
 |---|---|---|
 | `model` | milestone 1 | Wire types: envelope, opcodes, close-code policy, client properties. No I/O. |
 | `gateway` | milestone 1 | Main gateway (connect, IDENTIFY/RESUME, heartbeat, zombie detection, backoff), zlib-stream, QR remote auth. |
-| `rest` | milestone 1 | HTTP client with client headers and 429 handling. Per-route buckets in milestone 3. |
-| `app` | milestone 1-2 | Binary: CLI, token store, the state store (`store.rs`), store -> UI rows (`view.rs`), wiring. |
+| `rest` | milestone 1, 3 | HTTP client with client headers, per-route rate-limit buckets + global limit (`limiter.rs`), message endpoints (history, send, edit, delete, typing, ack, react). |
+| `app` | milestone 1-3 | Binary: CLI, token store, the state store (`store.rs`), the state task's logic (`session.rs`), store -> UI rows (`view.rs`), message markdown (`markdown.rs`), local time (`clock.rs`), safe link opening (`open.rs`). |
 | `cache` | milestone 3 | SQLite (rusqlite) for messages, plus a capped in-memory LRU. **Skipped in milestone 2 on purpose:** READY resends all guild/channel metadata on every connect, so caching it would add a dependency and ~6 MB for no startup gain. |
-| `ui` | milestone 2 | Slint window: server rail, channel list, DM home, unread/mention badges. Owns no state; takes `Update`s, emits `Intent`s. |
+| `ui` | milestone 2-3 | Slint window: server rail, channel list, DM home, badges, message list, composer. Owns no state; takes `Update`s, emits `Intent`s. `examples/snapshot.rs` renders it headlessly (software renderer) for layout checks without a display. |
 | `voice` | milestone 5 | Voice gateway, UDP, encryption, DAVE, Opus, WASAPI. |
 | `media` | milestone 6 | Media Foundation encode/decode, camera, Windows.Graphics.Capture. |
 
@@ -147,6 +147,35 @@ Video call, added on top of idle:
 
 **Milestone 1 (console):** ≤ 12 MB working set idle, CPU ≈ 0, wakeups only for heartbeats.
 
+## Messaging (milestone 3)
+
+* **One channel in memory.** The store holds the *open* channel's messages only (live growth is capped at 300;
+  scrolling back through history is not capped yet). Opening a channel drops the previous
+  window; reopening re-fetches 50 messages. No SQLite yet: a fetch of 50 messages is one request, and a
+  cache adds a dependency and ~1 MB+ for a gain only offline use would show. Revisit in M9 if search/offline is wanted.
+* **Sending** shows the message at once as *sending* with a client nonce. The gateway's `MESSAGE_CREATE`
+  (carries the nonce) and the REST reply race; whichever arrives first replaces the local row, the other is
+  a no-op, so the message appears exactly once (unit- and integration-tested both orders). A failure keeps the
+  row, marked *failed*, until the user removes it.
+* **No inline awaits.** REST calls are spawned tasks; results return to the state task over a channel
+  (`session::Done`). The state task never blocks on the network, so heartbeats/gateway reads are never stalled by a slow REST call.
+* **Typing** is one `sleep_until(earliest expiry)` in the state loop; no timers per user, no polling. Outgoing
+  typing is throttled to once per 8 s per channel.
+* **Rendering.** Message text is converted to the markdown subset Slint's `StyledText` supports
+  (`markdown.rs`): all literal punctuation is escaped, so message content can never inject markup, and masked
+  links (`[text](url)`) are shown as `text (url)` and are not clickable. Only plain `http(s)` URLs are clickable;
+  `open.rs` re-checks the scheme before `ShellExecuteW`. Unsupported syntax (headings, quotes) is approximated
+  with prefixes. If `StyledText` rejects the markdown, the plain text is shown instead.
+* **Lists** are Slint's virtualized `ListView`: only visible rows exist as widgets, and row heights are variable.
+  The view sticks to the bottom only if it was at the bottom when a message arrived; loading older history
+  keeps the former first row in view.
+* **Times** are converted to local time with `SystemTimeToTzSpecificLocalTime` (UTC off Windows).
+
+Deferred inside milestone 3 (tracked, not forgotten): image attachment/embed thumbnails (WIC decode
+on a worker thread), upload of attachments, emoji picker (the reaction button toggles 👍), custom-emoji and
+sticker images, message search/jump, mention autocomplete, spoiler reveal, read-only channel composer state
+(a 403 is shown as a notice), per-row keyboard actions (Up arrow edits the last own message).
+
 ## 7. Protocol notes
 
 Sources: the official Discord developer docs (bot gateway) plus community
@@ -194,9 +223,9 @@ Heartbeat: `{"op":"heartbeat"}` every interval. `cancel` means the user declined
   `X-Super-Properties` (base64 of the same properties as IDENTIFY) and
   `X-Discord-Locale`.
 * 429: wait `retry_after` from the body (falling back to the header, capped at
-  60 s) and retry up to 3 times. Milestone 3 adds per-route buckets
-  (`X-RateLimit-Bucket`, `-Remaining`, `-Reset-After`) and a global limiter
-  shared by all requests.
+  60 s) and retry up to 3 times. Since milestone 3 every request first takes a slot from
+  `limiter.rs`: route key = method + path with minor ids replaced (major ids channel/guild/webhook
+  kept), buckets shared by `X-RateLimit-Bucket` hash, `Remaining`/`Reset-After` honoured, global 429 respected.
 * A captcha response (`captcha_key` in the body) surfaces as `Error::Captcha`;
   we never try to solve one.
 
@@ -222,3 +251,6 @@ Expect milestone 5 to be the largest milestone.
 | Fixtures in `crates/gateway/tests/fixtures` | Synthetic | Replace with scrubbed real recordings (`QUIETCORD_DUMP_READY=<file> quietcord console`) |
 | READY shape for guilds, channels, `read_state`, `user_guild_settings`, `merged_members` | Taken from community docs (Userdoccers), unverified live; unknown fields are ignored and missing ones default, so a mismatch hides a feature rather than breaking login | Verify against a real READY dump |
 | Permission algorithm | Follows Discord's documented order; unit-tested, not tested against a real server's visibility | Compare visible channels with the official client |
+| `ack` body (`{"token":null}`) and other user-only endpoints | From community docs; unverified | Verify on a real account |
+| Message JSON shapes (`MESSAGE_CREATE/UPDATE`, reactions, typing `member`) | Taken from docs; every field defaults, so a mismatch drops a feature, not a message | Verify with a real session |
+| Message list scrolling (stick-to-bottom, keep position after prepend, hover action bar) | Verified only in the headless software renderer and CI screenshot | Try on a real machine with real data |

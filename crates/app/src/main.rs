@@ -8,6 +8,10 @@
 //!   quietcord qr         log in by scanning a QR code with the Discord phone app
 //!   quietcord logout     delete the stored token
 
+mod clock;
+mod markdown;
+mod open;
+mod session;
 mod store;
 mod token_store;
 mod view;
@@ -110,7 +114,7 @@ async fn qr_login(tls: Arc<rustls::ClientConfig>) -> ExitCode {
             Ok(t) => t,
             Err(e) => return fail(&format!("QR login failed: {e:?}")),
         };
-    let rest = match rest::Rest::new(rest::API, (*tls).clone()) {
+    let rest = match rest::Rest::new(rest::API, (*tls).clone(), None) {
         Ok(r) => r,
         Err(e) => return fail(&format!("{e:?}")),
     };
@@ -124,27 +128,6 @@ async fn qr_login(tls: Arc<rustls::ClientConfig>) -> ExitCode {
     match token {
         Ok(t) => store(&t),
         Err(e) => fail(&format!("could not decrypt token: {e:?}")),
-    }
-}
-
-/// The state task's link to the window.
-struct UiLink {
-    handle: ui::Handle,
-    intents: mpsc::UnboundedReceiver<ui::Intent>,
-    guild: Option<u64>,
-    channel: Option<u64>,
-}
-
-impl UiLink {
-    fn refresh(&self, s: &store::Store) {
-        let (title, rows) = view::channel_rows(s, self.guild);
-        self.handle.send(ui::Update::SelectedGuild(self.guild));
-        self.handle.send(ui::Update::Guilds(view::guild_rows(s)));
-        self.handle.send(ui::Update::Channels {
-            title,
-            rows,
-            selected: self.channel,
-        });
     }
 }
 
@@ -169,13 +152,7 @@ fn gui() -> ExitCode {
                         .enable_all()
                         .build()
                         .expect("tokio runtime");
-                    let link = UiLink {
-                        handle: handle.clone(),
-                        intents: irx,
-                        guild: None,
-                        channel: None,
-                    };
-                    let code = rt.block_on(connect(tls, Some(link)));
+                    let code = rt.block_on(connect(tls, Some((handle.clone(), irx))));
                     if code != ExitCode::SUCCESS {
                         handle.send(ui::Update::Status(
                             "Disconnected. See the console for details.".into(),
@@ -191,41 +168,56 @@ fn gui() -> ExitCode {
     }
 }
 
-async fn connect(tls: Arc<rustls::ClientConfig>, mut link: Option<UiLink>) -> ExitCode {
+async fn connect(
+    tls: Arc<rustls::ClientConfig>,
+    ui: Option<(ui::Handle, mpsc::UnboundedReceiver<ui::Intent>)>,
+) -> ExitCode {
     let Some(token) = token_store::load() else {
         return fail("not logged in: run `quietcord qr` or `quietcord login`");
     };
+    // The overrides let the CI benchmark and tests point at a local fake server.
+    let api = std::env::var("QUIETCORD_API").unwrap_or_else(|_| rest::API.into());
+    let rest = match rest::Rest::new(&api, (*tls).clone(), Some(token.clone())) {
+        Ok(r) => r,
+        Err(e) => return fail(&format!("REST setup failed: {e:?}")),
+    };
     let cfg = Config {
         token,
-        // Override lets the CI benchmark point at the local fake gateway.
         url: std::env::var("QUIETCORD_GATEWAY").unwrap_or_else(|_| gateway::GATEWAY_URL.into()),
         connector: Some(Connector::Rustls(tls)),
     };
-    let mut store = store::Store::default();
+    let (mut intents, sink) = match ui {
+        Some((handle, rx)) => {
+            let sink: session::Sink = Arc::new(move |u| {
+                handle.send(u);
+            });
+            (Some(rx), Some(sink))
+        }
+        None => (None, None),
+    };
+    let console = sink.is_none();
+    let (mut s, mut done) = session::Session::new(rest, sink);
     let (tx, mut rx) = mpsc::channel(64);
     let mut gw = tokio::spawn(gateway::run(cfg, tx));
     println!("Connecting…");
     loop {
         tokio::select! {
             intent = async {
-                match link.as_mut() {
-                    Some(l) => l.intents.recv().await,
+                match intents.as_mut() {
+                    Some(r) => r.recv().await,
                     None => std::future::pending().await,
                 }
             } => {
-                let (Some(intent), Some(l)) = (intent, link.as_mut()) else { return ExitCode::SUCCESS }; // window closed
-                match intent {
-                    ui::Intent::SelectGuild(g) => {
-                        (l.guild, l.channel) = (g, None);
-                        l.handle.send(ui::Update::Status("Select a channel.".into()));
-                    }
-                    ui::Intent::SelectChannel(c) => {
-                        l.channel = Some(c);
-                        l.handle.send(ui::Update::Status("Messages arrive in the next milestone.".into()));
-                    }
-                }
-                l.refresh(&store);
+                let Some(intent) = intent else { return ExitCode::SUCCESS }; // window closed
+                s.on_intent(intent);
             }
+            Some(d) = done.recv() => s.on_done(d),
+            () = async {
+                match s.typing_deadline() {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending().await,
+                }
+            } => s.on_typing_timer(),
             ev = rx.recv() => match ev {
                 Some(Event::Dispatch { t, d }) => match &*t {
                     "READY" => {
@@ -237,13 +229,9 @@ async fn connect(tls: Arc<rustls::ClientConfig>, mut link: Option<UiLink>) -> Ex
                                 let name = r.user.global_name.clone().unwrap_or_else(|| r.user.username.clone());
                                 // The benchmark script waits for a line starting with READY.
                                 println!("READY: logged in as {name} ({}), {} servers", r.user.username, r.guilds.len());
-                                store.apply_ready(r);
-                                match &link {
-                                    Some(l) => {
-                                        l.handle.send(ui::Update::Status("Select a channel.".into()));
-                                        l.refresh(&store);
-                                    }
-                                    None => print_tree(&store),
+                                s.on_ready(r);
+                                if console {
+                                    print_tree(&s.store);
                                 }
                             }
                             Err(e) => println!("READY (unparsed: {e})"),
@@ -251,18 +239,14 @@ async fn connect(tls: Arc<rustls::ClientConfig>, mut link: Option<UiLink>) -> Ex
                     }
                     "RESUMED" => println!("RESUMED"),
                     _ => {
-                        let diffs = store.dispatch(&t, d.get());
-                        match &link {
-                            Some(l) if !diffs.is_empty() => l.refresh(&store),
-                            Some(_) => {}
-                            None => diffs.iter().for_each(|d| println!("{d:?}")),
+                        let diffs = s.on_dispatch(&t, d.get());
+                        if console {
+                            diffs.iter().for_each(|d| println!("{d:?}"));
                         }
                     }
                 },
                 Some(Event::Reconnecting { resume, delay }) => {
-                    if let Some(l) = &link {
-                        l.handle.send(ui::Update::Status("Reconnecting…".into()));
-                    }
+                    s.status("Reconnecting…");
                     println!("Disconnected; {} in {:.1}s", if resume { "resuming" } else { "reconnecting" }, delay.as_secs_f32());
                 }
                 None => break,

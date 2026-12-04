@@ -1,12 +1,15 @@
 //! Discord REST (API v9).
 //!
-//! Milestone 1 makes one call (QR ticket exchange), so rate limiting is limited
-//! to honouring 429 `retry_after`. Per-route buckets + global limit land with
-//! messaging (milestone 3), when the client starts making repeated calls.
+//! Every request goes through [`limiter::Limiter`] (per-route buckets + global limit) before it is
+//! sent, and every response teaches it. `Rest` is cheap to clone: spawned tasks share one client.
+
+mod limiter;
 
 use std::any::Any;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use model::message::Message;
 use model::props;
 use reqwest::{Method, StatusCode, header};
 use serde::Deserialize;
@@ -29,14 +32,19 @@ impl From<reqwest::Error> for Error {
     }
 }
 
-pub struct Rest {
+#[derive(Clone)]
+pub struct Rest(Arc<Inner>);
+
+struct Inner {
     http: reqwest::Client,
     base: String,
+    token: Option<String>,
+    limiter: Mutex<limiter::Limiter>,
 }
 
 impl Rest {
-    /// `tls` is a `rustls::ClientConfig`, shared with the gateway.
-    pub fn new(base: &str, tls: impl Any) -> Result<Self, Error> {
+    /// `tls` is a `rustls::ClientConfig`, shared with the gateway. `token` is sent as `Authorization`.
+    pub fn new(base: &str, tls: impl Any, token: Option<String>) -> Result<Self, Error> {
         let mut h = header::HeaderMap::new();
         h.insert(
             "X-Super-Properties",
@@ -54,10 +62,12 @@ impl Rest {
             .pool_max_idle_per_host(1)
             .pool_idle_timeout(Duration::from_secs(30))
             .build()?;
-        Ok(Self {
+        Ok(Self(Arc::new(Inner {
             http,
             base: base.trim_end_matches('/').to_owned(),
-        })
+            token,
+            limiter: Mutex::default(),
+        })))
     }
 
     /// Exchange an approved QR-login ticket for the RSA-encrypted token.
@@ -70,7 +80,6 @@ impl Rest {
             .send(
                 Method::POST,
                 "/users/@me/remote-auth/login",
-                None,
                 Some(json!({ "ticket": ticket })),
             )
             .await?;
@@ -79,19 +88,125 @@ impl Rest {
         Ok(r.encrypted_token)
     }
 
+    /// Newest-first page of history; `before` pages backwards. Returned in the API's order (newest first).
+    pub async fn messages(
+        &self,
+        channel: u64,
+        before: Option<u64>,
+        limit: u8,
+    ) -> Result<Vec<Message>, Error> {
+        let mut path = format!("/channels/{channel}/messages?limit={limit}");
+        if let Some(b) = before {
+            path += &format!("&before={b}");
+        }
+        parse(&self.send(Method::GET, &path, None).await?)
+    }
+
+    /// `nonce` is echoed in the gateway's MESSAGE_CREATE so the caller can match it with this reply.
+    pub async fn send_message(
+        &self,
+        channel: u64,
+        content: &str,
+        reply_to: Option<u64>,
+        nonce: &str,
+    ) -> Result<Message, Error> {
+        let mut body = json!({ "content": content, "nonce": nonce, "tts": false });
+        if let Some(id) = reply_to {
+            body["message_reference"] =
+                json!({ "message_id": id.to_string(), "channel_id": channel.to_string() });
+        }
+        parse(
+            &self
+                .send(
+                    Method::POST,
+                    &format!("/channels/{channel}/messages"),
+                    Some(body),
+                )
+                .await?,
+        )
+    }
+
+    pub async fn edit_message(
+        &self,
+        channel: u64,
+        id: u64,
+        content: &str,
+    ) -> Result<Message, Error> {
+        let path = format!("/channels/{channel}/messages/{id}");
+        parse(
+            &self
+                .send(Method::PATCH, &path, Some(json!({ "content": content })))
+                .await?,
+        )
+    }
+
+    pub async fn delete_message(&self, channel: u64, id: u64) -> Result<(), Error> {
+        self.send(
+            Method::DELETE,
+            &format!("/channels/{channel}/messages/{id}"),
+            None,
+        )
+        .await
+        .map(drop)
+    }
+
+    pub async fn typing(&self, channel: u64) -> Result<(), Error> {
+        self.send(Method::POST, &format!("/channels/{channel}/typing"), None)
+            .await
+            .map(drop)
+    }
+
+    // shortcut: the body shape of the user-account ack is from community docs and unverified; verify on a real account.
+    pub async fn ack(&self, channel: u64, message: u64) -> Result<(), Error> {
+        let path = format!("/channels/{channel}/messages/{message}/ack");
+        self.send(Method::POST, &path, Some(json!({ "token": null })))
+            .await
+            .map(drop)
+    }
+
+    /// `emoji` is a unicode emoji, or `name:id` for a custom one.
+    pub async fn react(
+        &self,
+        channel: u64,
+        message: u64,
+        emoji: &str,
+        add: bool,
+    ) -> Result<(), Error> {
+        let path = format!(
+            "/channels/{channel}/messages/{message}/reactions/{}/@me",
+            percent_encode(emoji)
+        );
+        self.send(if add { Method::PUT } else { Method::DELETE }, &path, None)
+            .await
+            .map(drop)
+    }
+
     async fn send(
         &self,
         method: Method,
         path: &str,
-        token: Option<&str>,
         body: Option<Value>,
     ) -> Result<Vec<u8>, Error> {
+        let inner = &*self.0;
+        let route = limiter::route_key(method.as_str(), path);
         let mut tries = 0;
         loop {
-            let mut rb = self
+            // Wait for a slot; the lock is never held across an await.
+            loop {
+                let wait = inner
+                    .limiter
+                    .lock()
+                    .unwrap()
+                    .acquire(&route, Instant::now());
+                if wait.is_zero() {
+                    break;
+                }
+                tokio::time::sleep(wait).await;
+            }
+            let mut rb = inner
                 .http
-                .request(method.clone(), format!("{}{path}", self.base));
-            if let Some(t) = token {
+                .request(method.clone(), format!("{}{path}", inner.base));
+            if let Some(t) = &inner.token {
                 rb = rb.header(header::AUTHORIZATION, t);
             }
             if let Some(b) = &body {
@@ -99,15 +214,36 @@ impl Rest {
             }
             let res = rb.send().await?;
             let status = res.status();
-            let retry_header = res
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok()?.parse::<f64>().ok());
+            let hdr = |n: &str| {
+                res.headers()
+                    .get(n)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned)
+            };
+            let learned = limiter::Headers {
+                bucket: hdr("x-ratelimit-bucket"),
+                remaining: hdr("x-ratelimit-remaining").and_then(|v| v.parse().ok()),
+                reset_after: hdr("x-ratelimit-reset-after").and_then(|v| v.parse().ok()),
+            };
+            let retry_header = hdr("retry-after").and_then(|v| v.parse::<f64>().ok());
             let bytes = res.bytes().await?.to_vec();
+            {
+                let mut l = inner.limiter.lock().unwrap();
+                l.update(&route, Instant::now(), &learned);
+                if status == StatusCode::TOO_MANY_REQUESTS {
+                    let global =
+                        serde_json::from_slice::<Value>(&bytes).is_ok_and(|v| v["global"] == true);
+                    l.rate_limited(
+                        &route,
+                        Instant::now(),
+                        retry_after(&bytes, retry_header),
+                        global,
+                    );
+                }
+            }
             if status == StatusCode::TOO_MANY_REQUESTS && tries < MAX_429_RETRIES {
                 tries += 1;
-                tokio::time::sleep(retry_after(&bytes, retry_header)).await;
-                continue;
+                continue; // the limiter now holds the wait
             }
             if status.is_success() {
                 return Ok(bytes);
@@ -122,6 +258,30 @@ impl Rest {
             ));
         }
     }
+}
+
+fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
+    serde_json::from_slice(bytes).map_err(|e| {
+        Error::Status(
+            200,
+            format!(
+                "unexpected response ({e}): {}",
+                String::from_utf8_lossy(&bytes[..bytes.len().min(200)])
+            ),
+        )
+    })
+}
+
+fn percent_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }
 
 /// Body `retry_after` (seconds, float) wins over the header; capped so a bad value cannot hang us.
@@ -197,7 +357,7 @@ mod tests {
             json_response("200 OK", r#"{"encrypted_token":"ENC=="}"#),
         ])
         .await;
-        let rest = Rest::new(&base, tls()).unwrap();
+        let rest = Rest::new(&base, tls(), None).unwrap();
         assert_eq!(rest.remote_auth_login("T").await.unwrap(), "ENC==");
         let reqs = srv.await.unwrap();
         assert!(reqs[1].starts_with("POST /users/@me/remote-auth/login"));
@@ -212,10 +372,55 @@ mod tests {
             r#"{"captcha_key":["captcha-required"]}"#,
         )])
         .await;
-        let rest = Rest::new(&base, tls()).unwrap();
+        let rest = Rest::new(&base, tls(), None).unwrap();
         assert!(matches!(
             rest.remote_auth_login("T").await,
             Err(Error::Captcha)
         ));
+    }
+
+    fn json_with(headers: &str, body: &str) -> &'static str {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .leak()
+    }
+
+    #[tokio::test]
+    async fn exhausted_bucket_delays_the_next_request_and_token_is_sent() {
+        let limited = "X-RateLimit-Bucket: b1\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset-After: 0.4\r\n";
+        let (base, srv) = serve(vec![json_with(limited, "[]"), json_with("", "[]")]).await;
+        let rest = Rest::new(&base, tls(), Some("tok123".into())).unwrap();
+        let t0 = Instant::now();
+        rest.messages(7, None, 50).await.unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(300),
+            "first request must not wait"
+        );
+        rest.messages(7, Some(5), 50).await.unwrap();
+        assert!(
+            t0.elapsed() >= Duration::from_millis(350),
+            "second waited for reset_after, took {:?}",
+            t0.elapsed()
+        );
+        let reqs = srv.await.unwrap();
+        assert!(reqs[0].starts_with("GET /channels/7/messages?limit=50 "));
+        assert!(reqs[1].contains("before=5"));
+        assert!(reqs[0].to_lowercase().contains("authorization: tok123"));
+    }
+
+    #[tokio::test]
+    async fn send_message_body_has_nonce_and_reply_reference() {
+        let msg = r#"{"id":"9","channel_id":"7","author":{"id":"1","username":"me"},"content":"hi","nonce":"n1"}"#;
+        let (base, srv) = serve(vec![json_with("", msg)]).await;
+        let rest = Rest::new(&base, tls(), Some("t".into())).unwrap();
+        let m = rest.send_message(7, "hi", Some(5), "n1").await.unwrap();
+        assert_eq!((m.id, m.nonce_str().as_deref()), (9, Some("n1")));
+        let req = &srv.await.unwrap()[0];
+        assert!(
+            req.contains(r#""nonce":"n1""#) && req.contains(r#""message_id":"5""#),
+            "{req}"
+        );
     }
 }
