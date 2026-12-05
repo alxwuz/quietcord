@@ -12,7 +12,8 @@ pub fn snowflake<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum V<'a> {
-        S(&'a str),
+        // Cow, not &str: inside buffered (tagged/untagged) enums the string is owned.
+        S(#[serde(borrow)] std::borrow::Cow<'a, str>),
         N(u64),
     }
     match V::deserialize(d)? {
@@ -127,6 +128,9 @@ pub struct Role {
     pub permissions: Permissions,
     #[serde(default)]
     pub position: i32,
+    /// RGB; 0 = no colour.
+    #[serde(default)]
+    pub color: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -279,6 +283,20 @@ pub struct Ready {
     /// One list per guild, same order as `guilds`.
     #[serde(default)]
     pub merged_members: Vec<Vec<Member>>,
+    /// Friends' presences (some clients get these in READY_SUPPLEMENTAL instead; both are read).
+    #[serde(default)]
+    pub presences: Vec<crate::member::PresenceEntry>,
+    /// This account's sessions; the one with id "all" carries the effective status.
+    #[serde(default)]
+    pub sessions: Vec<SessionInfo>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionInfo {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub status: String,
 }
 
 /// Effective permissions of a member in a guild, optionally within one channel.
@@ -348,6 +366,7 @@ mod tests {
             name: String::new(),
             permissions: Permissions(bits),
             position: 0,
+            color: 0,
         };
         Guild {
             id: GUILD,

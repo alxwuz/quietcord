@@ -66,6 +66,7 @@ fn main() {
                     kind: ChannelKind::Header,
                     unread: false,
                     mentions: 0,
+                    status: None,
                 },
                 ChannelRow {
                     id: Some(2),
@@ -73,6 +74,15 @@ fn main() {
                     kind: ChannelKind::Text,
                     unread: true,
                     mentions: 0,
+                    status: None,
+                },
+                ChannelRow {
+                    id: Some(3),
+                    title: "friend (a DM)".into(),
+                    kind: ChannelKind::Dm,
+                    unread: false,
+                    mentions: 0,
+                    status: Some(Status::Idle),
                 },
             ],
             selected: Some(2),
@@ -120,6 +130,72 @@ fn main() {
     }
     apply(&w, Update::Messages(MsgOp::Reset(rows)));
     apply(&w, Update::Typing("alice is typing…".into()));
+    apply(
+        &w,
+        Update::Me {
+            name: "me".into(),
+            status: "dnd".into(),
+        },
+    );
+    apply(&w, Update::MembersShown(true));
+    let m = |id: u64, name: &str, sub: &str, status: Status, color: u32| MemberRow {
+        id,
+        header: false,
+        name: name.into(),
+        sub: sub.into(),
+        status,
+        color,
+    };
+    let h = |name: &str| MemberRow {
+        id: 0,
+        header: true,
+        name: name.into(),
+        sub: String::new(),
+        status: Status::Offline,
+        color: 0,
+    };
+    // 50 000 rows in the list, 7 loaded (the rest render as placeholders).
+    apply(
+        &w,
+        Update::Members(MemberOp::Reset {
+            total: 50_000,
+            rows: vec![
+                (0, h("ADMINS — 1")),
+                (
+                    1,
+                    m(1, "alice", "Playing Factorio", Status::Online, 0xe91e63),
+                ),
+                (2, h("ONLINE — 3")),
+                (3, m(2, "bob", "", Status::Idle, 0)),
+                (
+                    4,
+                    m(
+                        3,
+                        "carol with a very long display name indeed",
+                        "busy, do not ping",
+                        Status::Dnd,
+                        0,
+                    ),
+                ),
+                (5, m(4, "dave", "", Status::Online, 0)),
+                (6, h("OFFLINE — 49 993")),
+                (7, m(5, "erin", "", Status::Offline, 0)),
+            ],
+        }),
+    );
+    if std::env::var("PROFILE").is_ok() {
+        apply(
+            &w,
+            Update::Profile(Some(ProfileRow {
+                name: "alice".into(),
+                username: "alice_01".into(),
+                status: Status::Online,
+                activity: "Playing Factorio".into(),
+                roles: "Admins, Rustaceans".into(),
+                about: "she/her\nWrites a Discord client in her spare time.".into(),
+            })),
+        );
+    }
     w.show().unwrap();
     let mut buf = vec![Rgb8Pixel::default(); (width * height) as usize];
     for _ in 0..2 {

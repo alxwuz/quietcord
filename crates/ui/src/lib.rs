@@ -6,7 +6,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use std::cell::Cell;
+use std::collections::BTreeMap;
+
+use slint::{ComponentHandle, Model, ModelNotify, ModelRc, ModelTracker, VecModel};
 
 slint::include_modules!();
 
@@ -26,6 +29,14 @@ pub enum ChannelKind {
     Dm,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Offline,
+    Online,
+    Idle,
+    Dnd,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelRow {
     /// `None` for category headers.
@@ -34,6 +45,46 @@ pub struct ChannelRow {
     pub kind: ChannelKind,
     pub unread: bool,
     pub mentions: u32,
+    /// The other person's status, for one-to-one DMs.
+    pub status: Option<Status>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberRow {
+    /// 0 for a group header.
+    pub id: u64,
+    pub header: bool,
+    pub name: String,
+    /// Activity or custom status line.
+    pub sub: String,
+    pub status: Status,
+    /// Name colour (RGB), 0 = default.
+    pub color: u32,
+}
+
+/// Edits of the member list. Indices are positions in the whole list, most of which is never loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemberOp {
+    Reset {
+        total: usize,
+        rows: Vec<(usize, MemberRow)>,
+    },
+    Set(usize, MemberRow),
+    Insert(usize, MemberRow),
+    Remove(usize),
+    /// Rows `start..=end` are unknown again.
+    Clear(usize, usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileRow {
+    pub name: String,
+    pub username: String,
+    pub status: Status,
+    pub activity: String,
+    pub roles: String,
+    /// Pronouns and bio, once loaded.
+    pub about: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +135,16 @@ pub enum Update {
     Typing(String),
     /// A transient error line above the composer; empty clears it.
     Notice(String),
+    Members(MemberOp),
+    /// Whether the open channel has a member list (guild channels do, DMs do not).
+    MembersShown(bool),
+    /// The user panel: your name and status ("online", "idle", "dnd", "invisible").
+    Me {
+        name: String,
+        status: String,
+    },
+    /// Open (or refresh) the profile popup; `None` closes it.
+    Profile(Option<ProfileRow>),
     Guilds(Vec<GuildRow>),
     /// Sidebar title, channel rows, and which row (if any) is selected.
     Channels {
@@ -119,6 +180,129 @@ pub enum Intent {
     Typing,
     /// A link the user clicked; the app decides whether to open it.
     OpenLink(String),
+    /// The member list was scrolled; this row is at the top.
+    MembersScrolled(usize),
+    OpenProfile(u64),
+    CloseProfile,
+    /// "online", "idle", "dnd" or "invisible".
+    SetStatus(String),
+}
+
+fn status_int(s: Status) -> i32 {
+    match s {
+        Status::Offline => 0,
+        Status::Online => 1,
+        Status::Idle => 2,
+        Status::Dnd => 3,
+    }
+}
+
+fn member_item(r: &MemberRow) -> MemberItem {
+    MemberItem {
+        header: r.header,
+        known: true,
+        name: r.name.as_str().into(),
+        sub: r.sub.as_str().into(),
+        status: status_int(r.status),
+        has_color: r.color != 0,
+        color: slint::Color::from_rgb_u8(
+            (r.color >> 16) as u8,
+            (r.color >> 8) as u8,
+            r.color as u8,
+        ),
+    }
+}
+
+/// The member list as a Slint model: `total` rows, of which only the loaded ones are stored.
+/// A 100 000-member server costs the ~300 rows Discord sends, not 100 000 placeholders.
+#[derive(Default)]
+struct MemberModel {
+    total: Cell<usize>,
+    rows: RefCell<BTreeMap<usize, (u64, MemberItem)>>,
+    notify: ModelNotify,
+}
+
+impl Model for MemberModel {
+    type Data = MemberItem;
+    fn row_count(&self) -> usize {
+        self.total.get()
+    }
+    fn row_data(&self, i: usize) -> Option<MemberItem> {
+        if i >= self.total.get() {
+            return None;
+        }
+        Some(
+            self.rows
+                .borrow()
+                .get(&i)
+                .map(|r| r.1.clone())
+                .unwrap_or_default(),
+        )
+    }
+    fn model_tracker(&self) -> &dyn ModelTracker {
+        &self.notify
+    }
+}
+
+impl MemberModel {
+    fn apply(&self, op: MemberOp) {
+        let mut rows = self.rows.borrow_mut();
+        match op {
+            MemberOp::Reset { total, rows: new } => {
+                *rows = new
+                    .iter()
+                    .map(|(i, r)| (*i, (r.id, member_item(r))))
+                    .collect();
+                self.total.set(total);
+                drop(rows);
+                self.notify.reset();
+            }
+            MemberOp::Set(i, r) => {
+                rows.insert(i, (r.id, member_item(&r)));
+                drop(rows);
+                if i < self.total.get() {
+                    self.notify.row_changed(i);
+                }
+            }
+            MemberOp::Insert(i, r) => {
+                let tail = rows.split_off(&i);
+                rows.insert(i, (r.id, member_item(&r)));
+                rows.extend(tail.into_iter().map(|(k, v)| (k + 1, v)));
+                self.total.set(self.total.get() + 1);
+                drop(rows);
+                self.notify.row_added(i, 1);
+            }
+            MemberOp::Remove(i) => {
+                let tail = rows.split_off(&i);
+                rows.extend(
+                    tail.into_iter()
+                        .filter(|(k, _)| *k != i)
+                        .map(|(k, v)| (k - 1, v)),
+                );
+                let had = self.total.get();
+                self.total.set(had.saturating_sub(1));
+                drop(rows);
+                if i < had {
+                    self.notify.row_removed(i, 1);
+                }
+            }
+            MemberOp::Clear(a, b) => {
+                rows.retain(|k, _| *k < a || *k > b);
+                drop(rows);
+                for i in a..=b.min(self.total.get().saturating_sub(1)) {
+                    self.notify.row_changed(i);
+                }
+            }
+        }
+    }
+
+    fn id(&self, i: usize) -> Option<u64> {
+        self.rows
+            .borrow()
+            .get(&i)
+            .map(|r| r.0)
+            .filter(|id| *id != 0)
+    }
 }
 
 /// Thread-safe sender of updates to the window.
@@ -152,6 +336,7 @@ struct Ids {
     /// Scroll-to-top fires while a freshly opened list is still settling; ignore it until then.
     older_after: Option<Instant>,
     messages: Option<Rc<VecModel<MessageItem>>>,
+    members: Option<Rc<MemberModel>>,
 }
 
 thread_local! { static IDS: RefCell<Ids> = RefCell::default(); }
@@ -269,6 +454,30 @@ fn apply(w: &MainWindow, u: Update) {
         }
         Update::Messages(op) => apply_messages(w, op),
         Update::Typing(t) => w.set_typing(t.into()),
+        Update::Members(op) => {
+            if let Some(m) = IDS.with(|i| i.borrow().members.clone()) {
+                m.apply(op);
+            }
+        }
+        Update::MembersShown(on) => w.set_has_members(on),
+        Update::Me { name, status } => {
+            w.set_me_name(name.into());
+            w.set_me_status(status.into());
+        }
+        Update::Profile(p) => match p {
+            Some(p) => {
+                w.set_profile(ProfileItem {
+                    name: p.name.into(),
+                    username: p.username.into(),
+                    status: status_int(p.status),
+                    activity: p.activity.into(),
+                    roles: p.roles.into(),
+                    about: p.about.into(),
+                });
+                w.set_profile_open(true);
+            }
+            None => w.set_profile_open(false),
+        },
         Update::Notice(t) => w.set_notice(t.into()),
         Update::Guilds(rows) => {
             let sel = IDS.with(|i| i.borrow().selected_guild);
@@ -305,6 +514,7 @@ fn apply(w: &MainWindow, u: Update) {
                     unread: c.unread,
                     mentions: c.mentions as i32,
                     selected: c.id.is_some() && c.id == selected,
+                    status: c.status.map_or(-1, status_int),
                 })
                 .collect();
             IDS.with(|i| i.borrow_mut().channels = rows.iter().map(|c| c.id).collect());
@@ -382,6 +592,9 @@ fn wire(w: &MainWindow, on_intent: Rc<dyn Fn(Intent)>) {
     let messages = Rc::new(VecModel::<MessageItem>::default());
     IDS.with(|i| i.borrow_mut().messages = Some(messages.clone()));
     w.set_messages(messages.into());
+    let members = Rc::new(MemberModel::default());
+    IDS.with(|i| i.borrow_mut().members = Some(members.clone()));
+    w.set_members(ModelRc::from(members));
     w.set_home_selected(true);
     w.set_status("Connecting…".into());
     let f = on_intent.clone();
@@ -516,6 +729,24 @@ fn wire(w: &MainWindow, on_intent: Rc<dyn Fn(Intent)>) {
     });
     let f = on_intent.clone();
     w.on_typing_edited(move || f(Intent::Typing));
+    let f = on_intent.clone();
+    w.on_members_scrolled(move |i| f(Intent::MembersScrolled(usize::try_from(i).unwrap_or(0))));
+    let f = on_intent.clone();
+    w.on_member_clicked(move |i| {
+        let id = IDS.with(|s| {
+            s.borrow()
+                .members
+                .as_ref()
+                .and_then(|m| m.id(usize::try_from(i).ok()?))
+        });
+        if let Some(id) = id {
+            f(Intent::OpenProfile(id));
+        }
+    });
+    let f = on_intent.clone();
+    w.on_close_profile(move || f(Intent::CloseProfile));
+    let f = on_intent.clone();
+    w.on_set_status(move |s| f(Intent::SetStatus(s.to_string())));
     w.on_open_link(move |l| on_intent(Intent::OpenLink(l.to_string())));
 }
 
@@ -530,6 +761,44 @@ mod tests {
         assert_eq!(m.row_data(1), Some(9));
         let replaced = sync(&m, vec![1, 2]).expect("different length replaces the model");
         assert_eq!(replaced.row_count(), 2);
+    }
+
+    fn row(id: u64) -> MemberRow {
+        MemberRow {
+            id,
+            header: false,
+            name: id.to_string(),
+            sub: String::new(),
+            status: Status::Online,
+            color: 0,
+        }
+    }
+
+    #[test]
+    fn member_model_is_sparse_and_shifts() {
+        let m = MemberModel::default();
+        m.apply(MemberOp::Reset {
+            total: 100_000,
+            rows: vec![(0, row(1)), (1, row(2))],
+        });
+        assert_eq!(m.row_count(), 100_000);
+        assert_eq!(m.rows.borrow().len(), 2, "only loaded rows are stored");
+        assert!(
+            !m.row_data(50_000).unwrap().known,
+            "unloaded rows are placeholders"
+        );
+        m.apply(MemberOp::Insert(1, row(3)));
+        assert_eq!(
+            (m.id(0), m.id(1), m.id(2), m.row_count()),
+            (Some(1), Some(3), Some(2), 100_001)
+        );
+        m.apply(MemberOp::Remove(0));
+        assert_eq!(
+            (m.id(0), m.id(1), m.row_count()),
+            (Some(3), Some(2), 100_000)
+        );
+        m.apply(MemberOp::Clear(0, 0));
+        assert_eq!(m.id(0), None);
     }
 
     #[test]

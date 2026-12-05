@@ -58,6 +58,15 @@ fn generated_ready(base: &str, servers: u32) -> String {
     v["d"]["private_channels"] = dms.into();
     v["d"]["read_state"] = json!({"entries": entries});
     v["d"]["merged_members"] = members.into();
+    // Every third DM contact is online, idle or busy.
+    let presences: Vec<Value> = (0..30u64)
+        .filter(|d| d % 3 == 0)
+        .map(|d| {
+            json!({"user": {"id": (400 + d).to_string()},
+        "status": (["online", "idle", "dnd"][(d / 3 % 3) as usize])})
+        })
+        .collect();
+    v["d"]["presences"] = presences.into();
     v.to_string()
 }
 
@@ -94,6 +103,46 @@ fn messages_json(channel: &str, before: Option<u64>) -> String {
         })
         .collect();
     Value::Array(msgs).to_string()
+}
+
+/// The fake member list: 40 online, 960 offline (1 002 rows with the two group headers).
+const ONLINE: usize = 40;
+const OFFLINE: usize = 960;
+
+fn member_row(i: usize) -> serde_json::Value {
+    use serde_json::json;
+    let group = |id: &str, count: usize| json!({"group": {"id": id, "count": count}});
+    let member = |n: usize, status: &str| {
+        let activities = if n % 4 == 1 {
+            json!([{"type": 0, "name": "Factorio"}])
+        } else if n % 4 == 2 {
+            json!([{"type": 4, "name": "Custom Status", "state": "away from keyboard"}])
+        } else {
+            json!([])
+        };
+        json!({"member": {"user": {"id": (600 + n).to_string(), "username": format!("member{n}")}, "roles": [],
+            "presence": {"status": status, "activities": activities}}})
+    };
+    match i {
+        0 => group("online", ONLINE),
+        i if i <= ONLINE => member(i, ["online", "idle", "dnd"][i % 3]),
+        i if i == ONLINE + 1 => group("offline", OFFLINE),
+        i => member(i, "offline"),
+    }
+}
+
+/// GUILD_MEMBER_LIST_UPDATE with a SYNC per subscribed range.
+fn member_list(guild: &str, ranges: &[serde_json::Value]) -> String {
+    use serde_json::json;
+    let total = ONLINE + OFFLINE + 2;
+    let ops: Vec<_> = ranges
+        .iter()
+        .filter_map(|r| Some((r[0].as_u64()? as usize, r[1].as_u64()? as usize)))
+        .filter(|(a, _)| *a < total)
+        .map(|(a, b)| json!({"op": "SYNC", "range": [a, b], "items": (a..=b.min(total - 1)).map(member_row).collect::<Vec<_>>()}))
+        .collect();
+    json!({"op": 0, "t": "GUILD_MEMBER_LIST_UPDATE", "d": {"guild_id": guild, "id": "everyone", "member_count": total - 2,
+        "online_count": ONLINE, "groups": [{"id": "online", "count": ONLINE}, {"id": "offline", "count": OFFLINE}], "ops": ops}}).to_string()
 }
 
 fn http_response(body: &str) -> Vec<u8> {
@@ -188,10 +237,29 @@ async fn main() {
             while let Some(Ok(m)) = ws.next().await {
                 let Message::Text(t) = m else { continue };
                 let v: serde_json::Value = serde_json::from_str(&t).unwrap_or_default();
+                let list;
                 let reply = match v["op"].as_u64() {
                     Some(2) => &ready[..],
                     Some(6) => RESUMED,
                     Some(1) => r#"{"op":11,"d":null}"#,
+                    Some(37) => {
+                        // one guild, one channel per subscription in practice
+                        let Some((g, sub)) = v["d"]["subscriptions"]
+                            .as_object()
+                            .and_then(|m| m.iter().next())
+                        else {
+                            continue;
+                        };
+                        let Some(ranges) = sub["channels"]
+                            .as_object()
+                            .and_then(|c| c.values().next())
+                            .and_then(|r| r.as_array())
+                        else {
+                            continue;
+                        };
+                        list = member_list(g, ranges);
+                        &list[..]
+                    }
                     _ => continue,
                 };
                 if ws

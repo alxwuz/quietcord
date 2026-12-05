@@ -5,7 +5,8 @@ use ui::{ChannelRow, GuildRow};
 
 use crate::clock;
 use crate::markdown::{self, Kind};
-use crate::store::{Entry, MsgDiff, SendState, Store};
+use crate::store::{Entry, MemberDiff, MsgDiff, SendState, Store};
+use model::member::{ListItem, Status};
 use model::message::{Message, Reaction};
 
 pub fn guild_rows(s: &Store) -> Vec<GuildRow> {
@@ -37,6 +38,7 @@ pub fn channel_rows(s: &Store, guild: Option<u64>) -> (String, Vec<ChannelRow>) 
                     kind: ui::ChannelKind::Dm,
                     unread: u.unread,
                     mentions: u.mentions,
+                    status: s.dm_status(c).map(status),
                 }
             })
             .collect();
@@ -57,6 +59,7 @@ pub fn channel_rows(s: &Store, guild: Option<u64>) -> (String, Vec<ChannelRow>) 
                 kind: ui::ChannelKind::Header,
                 unread: false,
                 mentions: 0,
+                status: None,
             });
         }
         for c in chans {
@@ -72,6 +75,7 @@ pub fn channel_rows(s: &Store, guild: Option<u64>) -> (String, Vec<ChannelRow>) 
                 kind,
                 unread: u.unread,
                 mentions: u.mentions,
+                status: None,
             });
         }
     }
@@ -170,6 +174,115 @@ pub fn message_op(s: &Store, d: &MsgDiff) -> Option<ui::MsgOp> {
     })
 }
 
+pub fn status(s: Status) -> ui::Status {
+    match s {
+        Status::Offline => ui::Status::Offline,
+        Status::Online => ui::Status::Online,
+        Status::Idle => ui::Status::Idle,
+        Status::Dnd => ui::Status::Dnd,
+    }
+}
+
+fn member_row(s: &Store, guild: u64, it: &ListItem) -> Option<ui::MemberRow> {
+    if let Some(g) = &it.group {
+        let name = match g.id.as_str() {
+            "online" => "Online".to_owned(),
+            "offline" => "Offline".to_owned(),
+            id => id
+                .parse()
+                .ok()
+                .and_then(|r| s.role_name(guild, r))
+                .unwrap_or("Members")
+                .to_owned(),
+        };
+        return Some(ui::MemberRow {
+            id: 0,
+            header: true,
+            name: format!("{} — {}", name.to_uppercase(), g.count),
+            sub: String::new(),
+            status: ui::Status::Offline,
+            color: 0,
+        });
+    }
+    let m = it.member.as_ref()?;
+    Some(ui::MemberRow {
+        id: m.user.id,
+        header: false,
+        name: m.name().to_owned(),
+        sub: m.presence.activity_line().unwrap_or_default(),
+        status: status(m.presence.status),
+        color: s.role_color(guild, &m.roles),
+    })
+}
+
+/// Translate a member-list diff into the window's list operation.
+pub fn member_op(s: &Store, d: &MemberDiff) -> Option<ui::MemberOp> {
+    let l = s.member_list()?;
+    let row = |i: usize| l.rows.get(&i).and_then(|it| member_row(s, l.guild, it));
+    Some(match *d {
+        MemberDiff::Reset => ui::MemberOp::Reset {
+            total: l.total,
+            rows: l
+                .rows
+                .iter()
+                .filter_map(|(i, it)| Some((*i, member_row(s, l.guild, it)?)))
+                .collect(),
+        },
+        MemberDiff::Set(i) => match row(i) {
+            Some(r) => ui::MemberOp::Set(i, r),
+            None => ui::MemberOp::Clear(i, i),
+        },
+        MemberDiff::Insert(i) => ui::MemberOp::Insert(i, row(i)?),
+        MemberDiff::Remove(i) => ui::MemberOp::Remove(i),
+        MemberDiff::Clear(a, b) => ui::MemberOp::Clear(a, b),
+    })
+}
+
+/// The profile popup for a member of the open list (or a DM contact), with `about` once loaded.
+pub fn profile(
+    s: &Store,
+    guild: Option<u64>,
+    user: u64,
+    about: Option<String>,
+) -> Option<ui::ProfileRow> {
+    let listed = s.member_list().and_then(|l| {
+        l.rows
+            .values()
+            .find_map(|it| it.member.as_ref().filter(|m| m.user.id == user))
+    });
+    let m = listed?;
+    let roles: Vec<&str> = guild
+        .map(|g| m.roles.iter().filter_map(|r| s.role_name(g, *r)).collect())
+        .unwrap_or_default();
+    Some(ui::ProfileRow {
+        name: m.name().to_owned(),
+        username: m.user.username.clone(),
+        status: status(m.presence.status),
+        activity: m.presence.activity_line().unwrap_or_default(),
+        roles: roles.join(", "),
+        about: about.unwrap_or_default(),
+    })
+}
+
+/// Pronouns and bio from `GET /users/{id}/profile` (shape unverified: any missing part is skipped).
+pub fn about(v: &serde_json::Value) -> Option<String> {
+    let pick = |k: &str| {
+        [
+            &v["guild_member_profile"][k],
+            &v["user_profile"][k],
+            &v["user"][k],
+        ]
+        .into_iter()
+        .find_map(|x| x.as_str().filter(|s| !s.trim().is_empty()))
+        .map(|s| s.chars().take(400).collect::<String>())
+    };
+    let parts: Vec<String> = [pick("pronouns"), pick("bio")]
+        .into_iter()
+        .flatten()
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
 pub fn typing_text(names: &[&str]) -> String {
     match names {
         [] => String::new(),
@@ -235,6 +348,13 @@ mod tests {
             (rows[0].id, rows[0].title.as_str(), rows[0].unread),
             (Some(20), "bob", true)
         );
+    }
+
+    #[test]
+    fn about_from_profile_json() {
+        let v = serde_json::json!({"user":{"bio":"old"},"user_profile":{"bio":"hi there","pronouns":"they/them"},"guild_member_profile":{"bio":""}});
+        assert_eq!(about(&v).as_deref(), Some("they/them\nhi there"));
+        assert_eq!(about(&serde_json::json!({})), None);
     }
 
     #[test]

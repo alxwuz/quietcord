@@ -196,9 +196,10 @@ async fn connect(
         None => (None, None),
     };
     let console = sink.is_none();
-    let (mut s, mut done) = session::Session::new(rest, sink);
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (mut s, mut done) = session::Session::new(rest, cmd_tx, sink);
     let (tx, mut rx) = mpsc::channel(64);
-    let mut gw = tokio::spawn(gateway::run(cfg, tx));
+    let mut gw = tokio::spawn(gateway::run(cfg, tx, cmd_rx));
     println!("Connecting…");
     loop {
         tokio::select! {

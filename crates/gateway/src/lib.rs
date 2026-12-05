@@ -58,7 +58,13 @@ enum End {
 }
 
 /// Run until `events` is dropped (`Ok`) or the gateway rejects the session (`Err`).
-pub async fn run(cfg: Config, events: mpsc::Sender<Event>) -> Result<(), Fatal> {
+/// `commands` are raw payloads (e.g. op 3 presence, op 37 subscriptions) sent once the session is
+/// established; they wait in the channel while disconnected. The app resends its subscriptions after READY.
+pub async fn run(
+    cfg: Config,
+    events: mpsc::Sender<Event>,
+    mut commands: mpsc::UnboundedReceiver<String>,
+) -> Result<(), Fatal> {
     let mut session: Option<Session> = None;
     let mut seq: Option<u64> = None;
     // Connections in a row that ended before READY/RESUMED.
@@ -75,6 +81,7 @@ pub async fn run(cfg: Config, events: mpsc::Sender<Event>) -> Result<(), Fatal> 
             &mut session,
             &mut seq,
             &events,
+            &mut commands,
             &mut established,
         )
         .await;
@@ -125,6 +132,7 @@ async fn connect(
     session: &mut Option<Session>,
     seq: &mut Option<u64>,
     events: &mpsc::Sender<Event>,
+    commands: &mut mpsc::UnboundedReceiver<String>,
     established: &mut bool,
 ) -> End {
     let Ok(mut req) = url.into_client_request() else {
@@ -233,6 +241,10 @@ async fn connect(
                 }
                 hb.as_mut().reset(Instant::now() + iv);
             }
+            cmd = commands.recv(), if *established => match cmd {
+                Some(c) => if tx.send(Message::Text(c.into())).await.is_err() { return End::Resume },
+                None => return End::Shutdown,
+            },
             _ = events.closed() => return End::Shutdown,
         }
     }

@@ -37,11 +37,11 @@ jobs:
           $env:QUIETCORD_TOKEN = 'ci-fake-token'
           $env:QUIETCORD_API = 'http://127.0.0.1:9100'
           # 1. Same scenario as the milestone 2 baseline (no channel open): the regression check.
-          $row1 = .\bench\bench.ps1 -Label "M3 idle, no channel open (M2-comparable)" -SettleSeconds 15 -SampleSeconds 60
+          $row1 = .\bench\bench.ps1 -Label "M4 idle, no channel open (M3-comparable)" -SettleSeconds 15 -SampleSeconds 60
           Copy-Item bench.json bench-idle.json
           # 2. A channel open with 50 messages loaded. The composer is not focused (no caret timer).
           $env:QUIETCORD_OPEN_CHANNEL = '200000000000000001'
-          $row2 = .\bench\bench.ps1 -Label "M3 idle, channel open with 50 messages" -Screenshot ui.png -SettleSeconds 15 -SampleSeconds 60
+          $row2 = .\bench\bench.ps1 -Label "M4 idle, channel open: 50 messages + member list" -Screenshot ui.png -SettleSeconds 15 -SampleSeconds 60
           Copy-Item bench.json bench-channel.json
           Stop-Process -Id $gw.Id
           $hdr = "| Date | Label | WS MB | Private MB | Peak MB | CPU % | Ctx/s | Threads | READY |`n|---|---|---|---|---|---|---|---|---|"
@@ -51,10 +51,10 @@ jobs:
         shell: pwsh
         run: |
           # Budget: the spec's 60 MB for the whole client. Idle baseline is ~0 ctx/s (heartbeat every ~41 s); 5 leaves headroom for noise.
-          # The no-channel row may not regress more than ~10% against the milestone 2 baseline (28.5 MB).
+          # The no-channel row may not regress more than ~10% against the previous milestone (M3: 28.8 MB).
           $i = Get-Content bench-idle.json | ConvertFrom-Json
           $c = Get-Content bench-channel.json | ConvertFrom-Json
-          if ($i.ws_mb -gt 31.5) { throw ("no-channel working set {0:N1} MB regressed past M2's 28.5 MB (+10%)" -f $i.ws_mb) }
+          if ($i.ws_mb -gt 31.7) { throw ("no-channel working set {0:N1} MB regressed past M3 28.8 MB (+10%)" -f $i.ws_mb) }
           foreach ($b in $i, $c) {
             if ($b.ws_mb -gt 60) { throw ("working set {0:N1} MB exceeds the 60 MB budget" -f $b.ws_mb) }
             if ($b.ctx_per_s -lt 0 -or $b.ctx_per_s -gt 5) { throw ("idle context switches {0:N1}/s (limit 5, -1 = no valid sample)" -f $b.ctx_per_s) }

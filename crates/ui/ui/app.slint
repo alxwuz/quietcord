@@ -18,7 +18,25 @@ global Theme {
 
 export struct GuildItem { name: string, initial: string, unread: bool, mentions: int, selected: bool }
 // kind: 0 category header, 1 text-like, 2 voice, 3 direct message
-export struct ChannelItem { title: string, kind: int, unread: bool, mentions: int, selected: bool }
+// status: -1 none, 0 offline, 1 online, 2 idle, 3 do not disturb
+export struct ChannelItem { title: string, kind: int, unread: bool, mentions: int, selected: bool, status: int }
+// known: false = a row Discord has not sent (outside the subscribed ranges)
+export struct MemberItem { header: bool, known: bool, name: string, sub: string, status: int, has-color: bool, color: color }
+export struct ProfileItem { name: string, username: string, status: int, activity: string, roles: string, about: string }
+
+component StatusDot inherits Rectangle {
+    in property <int> status;
+    width: 10px;
+    height: 10px;
+    border-radius: 5px;
+    background: status == 1 ? #23a55a : status == 2 ? #f0b232 : status == 3 ? #f23f43 : #80848e;
+}
+
+global Names {
+    pure public function status(s: int) -> string {
+        return s == 1 ? "Online" : s == 2 ? "Idle" : s == 3 ? "Do Not Disturb" : "Offline";
+    }
+}
 
 // state: 0 sent, 1 sending, 2 failed
 export struct MessageItem {
@@ -71,11 +89,12 @@ component ChannelButton inherits Rectangle {
     background: item.selected ? Theme.hover : ta.has-hover && item.kind != 0 ? Theme.hover : transparent;
     border-radius: 4px;
     accessible-role: button; // must be constant; headers are announced by label
-    accessible-label: (item.kind == 0 ? "Category " : "") + item.title + (item.mentions > 0 ? ", " + item.mentions + " mentions" : item.unread ? ", unread" : "");
+    accessible-label: (item.kind == 0 ? "Category " : "") + item.title + (item.status >= 0 ? ", " + Names.status(item.status) : "") + (item.mentions > 0 ? ", " + item.mentions + " mentions" : item.unread ? ", unread" : "");
     HorizontalLayout {
         padding-left: item.kind == 0 ? 6px : 12px;
         padding-right: 8px;
         spacing: 6px;
+        if item.status >= 0: VerticalLayout { alignment: center; StatusDot { status: item.status; } }
         Text {
             text: (item.kind == 1 ? "# " : item.kind == 2 ? "🔊 " : "") + item.title; // kind 3 (DM) has no prefix
             color: item.unread || item.mentions > 0 || item.selected ? Theme.bright : Theme.muted;
@@ -162,6 +181,33 @@ component MessageRowView inherits TouchArea {
     }
 }
 
+component MemberRowView inherits TouchArea {
+    in property <MemberItem> item;
+    height: 40px; // fixed: the app maps scroll position to row index with it
+    enabled: item.known && !item.header;
+    accessible-role: list-item;
+    accessible-label: !item.known ? "Loading" : item.header ? item.name : item.name + ", " + Names.status(item.status) + (item.sub != "" ? ", " + item.sub : "");
+    Rectangle { background: root.has-hover ? Theme.hover : transparent; border-radius: 4px; x: 8px; width: parent.width - 16px; }
+    if item.header: Text {
+        x: 16px; y: parent.height - self.height - 6px;
+        text: item.name; color: Theme.muted; font-size: 11px; font-weight: 700; overflow: elide; width: parent.width - 32px;
+    }
+    if !item.known: Rectangle { x: 16px; width: 120px; height: 10px; border-radius: 5px; background: Theme.hover; }
+    if item.known && !item.header: HorizontalLayout {
+        padding-left: 16px; padding-right: 8px; spacing: 10px;
+        VerticalLayout { alignment: center; StatusDot { status: item.status; } }
+        VerticalLayout {
+            alignment: center;
+            Text {
+                text: item.name; font-size: 14px; overflow: elide;
+                color: item.has-color ? item.color : item.status == 0 ? Theme.muted : Theme.text;
+                opacity: item.status == 0 ? 0.6 : 1.0;
+            }
+            if item.sub != "": Text { text: item.sub; font-size: 11px; color: Theme.muted; overflow: elide; }
+        }
+    }
+}
+
 export component MainWindow inherits Window {
     title: "quietcord";
     min-width: 640px;
@@ -198,6 +244,18 @@ export component MainWindow inherits Window {
     callback open-link(string);
     public function scroll-to-row(row: int) { list.ensure-row-visible(row, ScrollBehavior.instant); }
     public function focus-composer() { input.focus(); }
+    in property <[MemberItem]> members;
+    in property <bool> has-members;
+    in-out property <bool> show-members: true;
+    in property <string> me-name;
+    in property <string> me-status: "online";
+    in property <bool> profile-open;
+    in property <ProfileItem> profile;
+    private property <bool> status-menu: false;
+    callback members-scrolled(int);
+    callback member-clicked(int);
+    callback close-profile;
+    callback set-status(string);
     // index into `guilds`, or -1 for the DM home button
     callback guild-clicked(int);
     callback channel-clicked(int);
@@ -237,6 +295,28 @@ export component MainWindow inherits Window {
                 ListView {
                     for c[i] in root.channels: ChannelButton { item: c; clicked => { root.channel-clicked(i); } }
                 }
+                // user panel: your name and status; click to change status
+                Rectangle {
+                    height: 52px;
+                    background: #232428;
+                    accessible-role: button;
+                    accessible-label: "Status: " + root.me-status + ". Change status";
+                    me-ta := TouchArea { clicked => { root.status-menu = !root.status-menu; } }
+                    HorizontalLayout {
+                        padding-left: 12px; padding-right: 12px; spacing: 10px;
+                        VerticalLayout { alignment: center; StatusDot {
+                            status: root.me-status == "online" ? 1 : root.me-status == "idle" ? 2 : root.me-status == "dnd" ? 3 : 0;
+                        } }
+                        VerticalLayout {
+                            alignment: center;
+                            Text { text: root.me-name; color: Theme.bright; font-size: 14px; font-weight: 700; overflow: elide; }
+                            Text {
+                                text: root.me-status == "dnd" ? "Do Not Disturb" : root.me-status == "idle" ? "Idle" : root.me-status == "invisible" ? "Invisible" : "Online";
+                                color: Theme.muted; font-size: 11px;
+                            }
+                        }
+                    }
+                }
             }
         }
         Rectangle {
@@ -253,7 +333,16 @@ export component MainWindow inherits Window {
                 visible: root.has-channel;
                 Rectangle {
                     height: 48px;
-                    Text { x: 16px; text: root.chat-title; color: Theme.bright; font-size: 15px; font-weight: 700; vertical-alignment: center; overflow: elide; width: parent.width - 32px; }
+                    Text { x: 16px; text: root.chat-title; color: Theme.bright; font-size: 15px; font-weight: 700; vertical-alignment: center; overflow: elide; width: parent.width - 96px; }
+                    if root.has-members: Rectangle {
+                        x: parent.width - self.width - 12px; width: 72px; height: 26px; border-radius: 4px;
+                        background: mt.has-hover || root.show-members ? Theme.hover : transparent;
+                        accessible-role: button;
+                        accessible-label: root.show-members ? "Hide member list" : "Show member list";
+                        accessible-action-default => { root.show-members = !root.show-members; }
+                        Text { text: "Members"; color: Theme.text; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                        mt := TouchArea { clicked => { root.show-members = !root.show-members; } }
+                    }
                 }
                 list := ListView {
                     changed content-y => { if self.content-y > -40px { root.load-older(); } }
@@ -318,6 +407,71 @@ export component MainWindow inherits Window {
                     }
                     }
                 }
+            }
+        }
+        if root.has-channel && root.has-members && root.show-members: Rectangle {
+            width: 240px;
+            background: Theme.side;
+            ListView {
+                changed content-y => { root.members-scrolled(floor(-self.content-y / 40px)); }
+                for m[i] in root.members: MemberRowView { item: m; clicked => { root.member-clicked(i); } }
+            }
+        }
+    }
+    if root.status-menu: Rectangle {
+        // the status menu, above the user panel
+        x: 72px + 8px; y: root.height - 52px - self.height - 4px; width: 224px; height: 4 * 32px + 8px;
+        background: #111214; border-radius: 6px;
+        VerticalLayout {
+            padding: 4px;
+            for s in [{id: "online", label: "Online", n: 1}, {id: "idle", label: "Idle", n: 2}, {id: "dnd", label: "Do Not Disturb", n: 3}, {id: "invisible", label: "Invisible", n: 0}]: Rectangle {
+                height: 32px; border-radius: 4px;
+                background: sta.has-hover ? Theme.accent : transparent;
+                accessible-role: button;
+                accessible-label: "Set status: " + s.label;
+                accessible-action-default => { root.set-status(s.id); root.status-menu = false; }
+                HorizontalLayout {
+                    padding-left: 10px; spacing: 10px;
+                    VerticalLayout { alignment: center; StatusDot { status: s.n; } }
+                    Text { text: s.label; color: Theme.text; font-size: 14px; vertical-alignment: center; }
+                }
+                sta := TouchArea { clicked => { root.set-status(s.id); root.status-menu = false; } }
+            }
+        }
+    }
+    if root.profile-open: TouchArea {
+        // click outside the card closes it
+        clicked => { root.close-profile(); }
+        Rectangle {
+            x: root.width - self.width - (root.show-members && root.has-members ? 248px : 16px); y: 56px; width: 300px;
+            height: card.preferred-height;
+            background: #111214; border-radius: 8px;
+            accessible-role: groupbox;
+            accessible-label: "Profile of " + root.profile.name;
+            TouchArea { } // clicks on the card itself do not close it
+            card := VerticalLayout {
+                padding: 16px; spacing: 6px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: root.profile.name; color: Theme.bright; font-size: 18px; font-weight: 700; overflow: elide; horizontal-stretch: 1; }
+                    Rectangle {
+                        width: 24px; height: 24px; border-radius: 4px;
+                        background: cx.has-hover ? Theme.hover : transparent;
+                        accessible-role: button; accessible-label: "Close profile";
+                        accessible-action-default => { root.close-profile(); }
+                        Text { text: "✕"; color: Theme.muted; horizontal-alignment: center; vertical-alignment: center; }
+                        cx := TouchArea { clicked => { root.close-profile(); } }
+                    }
+                }
+                Text { text: root.profile.username; color: Theme.muted; font-size: 13px; }
+                HorizontalLayout {
+                    spacing: 8px; alignment: start;
+                    VerticalLayout { alignment: center; StatusDot { status: root.profile.status; } }
+                    Text { text: Names.status(root.profile.status); color: Theme.text; font-size: 13px; }
+                }
+                if root.profile.activity != "": Text { text: root.profile.activity; color: Theme.text; font-size: 13px; wrap: word-wrap; }
+                if root.profile.roles != "": Text { text: "Roles: " + root.profile.roles; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
+                if root.profile.about != "": Text { text: root.profile.about; color: Theme.text; font-size: 13px; wrap: word-wrap; }
             }
         }
     }

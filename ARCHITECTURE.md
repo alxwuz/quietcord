@@ -78,11 +78,11 @@ Slint wins on the criteria that matter at idle. Open risks, to re-check on real 
 | Crate | Status | Responsibility |
 |---|---|---|
 | `model` | milestone 1 | Wire types: envelope, opcodes, close-code policy, client properties. No I/O. |
-| `gateway` | milestone 1 | Main gateway (connect, IDENTIFY/RESUME, heartbeat, zombie detection, backoff), zlib-stream, QR remote auth. |
+| `gateway` | milestone 1, 4 | Main gateway (connect, IDENTIFY/RESUME, heartbeat, zombie detection, backoff), zlib-stream, QR remote auth. Outgoing commands (op 3 presence, op 37 subscriptions) queue until the session is established. |
 | `rest` | milestone 1, 3 | HTTP client with client headers, per-route rate-limit buckets + global limit (`limiter.rs`), message endpoints (history, send, edit, delete, typing, ack, react). |
 | `app` | milestone 1-3 | Binary: CLI, token store, the state store (`store.rs`), the state task's logic (`session.rs`), store -> UI rows (`view.rs`), message markdown (`markdown.rs`), local time (`clock.rs`), safe link opening (`open.rs`). |
 | `cache` | milestone 3 | SQLite (rusqlite) for messages, plus a capped in-memory LRU. **Skipped in milestone 2 on purpose:** READY resends all guild/channel metadata on every connect, so caching it would add a dependency and ~6 MB for no startup gain. |
-| `ui` | milestone 2-3 | Slint window: server rail, channel list, DM home, badges, message list, composer. Owns no state; takes `Update`s, emits `Intent`s. `examples/snapshot.rs` renders it headlessly (software renderer) for layout checks without a display. |
+| `ui` | milestone 2-4 | Slint window: server rail, channel list, DM home, badges, message list, composer, member list, user panel + status menu, profile card. Owns no state; takes `Update`s, emits `Intent`s. `examples/snapshot.rs` renders it headlessly (software renderer) for layout checks without a display. |
 | `voice` | milestone 5 | Voice gateway, UDP, encryption, DAVE, Opus, WASAPI. |
 | `media` | milestone 6 | Media Foundation encode/decode, camera, Windows.Graphics.Capture. |
 
@@ -180,6 +180,28 @@ on a worker thread), upload of attachments, emoji picker (the reaction button to
 sticker images, message search/jump, mention autocomplete, spoiler reveal, read-only channel composer state
 (a 403 is shown as a notice), per-row keyboard actions (Up arrow edits the last own message).
 
+## Members, presence, profiles (milestone 4)
+
+* **Member list = Discord's lazy list.** Opening a guild channel sends op 37 (`GUILD_SUBSCRIPTIONS_BULK`) for that
+  channel with row ranges; the server answers with `GUILD_MEMBER_LIST_UPDATE` (SYNC / INSERT / UPDATE / DELETE /
+  INVALIDATE by row index). Ranges are `[0,99]` plus the 100-row chunk in view and the next one, re-sent only when
+  the chunk changes (`session::member_ranges`). Nothing is fetched per member.
+* **Sparse rows.** The store keeps only received rows (`BTreeMap<index, item>`) and the list length (from the
+  groups). The UI uses a custom Slint `Model` over the same sparse map, so a 100 000-member server costs the
+  ~300 rows Discord sends, not 100 000 placeholders; unknown rows render as grey bars. If ops do not add up to
+  the groups' total, the UI is resynced wholesale instead of drifting.
+* **Presence.** Friends' presence comes from READY `presences` and READY_SUPPLEMENTAL `merged_presences.friends`,
+  then `PRESENCE_UPDATE`; it drives the dots on one-to-one DMs. Guild presence comes inside the member list
+  (and `PRESENCE_UPDATE` with a `guild_id` for listed members). No presence is stored for anyone else.
+* **Own status.** Read from READY `sessions`; changed with op 3. This sets the session's status only; Discord saves
+  the preferred status in the protobuf settings, which we do not write yet (shortcut).
+* **Profile card.** Opens at once from what the member list holds (name, roles, status, activity); bio and pronouns
+  follow from one `GET /users/{id}/profile` per click. The rows are fixed-height (40 px) so the scroll position
+  maps to a row index without measuring.
+
+Deferred: avatars (image decode, shared with M3's thumbnails), the DM list's own lazy presence for non-friends,
+member search, role colours from gradient roles, mutual servers/friends on the card, persistent status (settings proto).
+
 ## 7. Protocol notes
 
 Sources: the official Discord developer docs (bot gateway) plus community
@@ -258,3 +280,5 @@ Expect milestone 5 to be the largest milestone.
 | `ack` body (`{"token":null}`) and other user-only endpoints | From community docs; unverified | Verify on a real account |
 | Message JSON shapes (`MESSAGE_CREATE/UPDATE`, reactions, typing `member`) | Taken from docs; every field defaults, so a mismatch drops a feature, not a message | Verify with a real session |
 | Message list scrolling (stick-to-bottom, keep position after prepend, hover action bar) | Verified only in the headless software renderer and CI screenshot | Try on a real machine with real data |
+| Op 37 subscription shape and `GUILD_MEMBER_LIST_UPDATE` ops, READY `presences`/`sessions`, READY_SUPPLEMENTAL `merged_presences` | From community docs; unverified | Verify with a real session; the parser skips unknown ops and defaults missing fields |
+| `GET /users/{id}/profile` response shape | Unverified; only bio/pronouns are read, anything missing is skipped | Verify on a real account |

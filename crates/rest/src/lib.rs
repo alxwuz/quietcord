@@ -164,6 +164,17 @@ impl Rest {
             .map(drop)
     }
 
+    /// A user's profile (bio, pronouns, ...) as raw JSON: the shape is unverified, so the caller
+    /// picks out what it needs and tolerates anything missing.
+    pub async fn user_profile(&self, user: u64, guild: Option<u64>) -> Result<Value, Error> {
+        let mut path =
+            format!("/users/{user}/profile?with_mutual_guilds=false&with_mutual_friends=false");
+        if let Some(g) = guild {
+            path += &format!("&guild_id={g}");
+        }
+        parse(&self.send(Method::GET, &path, None).await?)
+    }
+
     /// `emoji` is a unicode emoji, or `name:id` for a custom one.
     pub async fn react(
         &self,

@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 
 use crate::store::{Diff, MsgDiff, PAGE, Store};
 use crate::view;
+use model::member::{presence_payload, subscribe_payload};
 
 pub type Sink = Arc<dyn Fn(ui::Update) + Send + Sync>;
 
@@ -36,11 +37,32 @@ pub enum Done {
     },
     /// A call whose success arrives through the gateway; only failures matter.
     Failed(String),
+    /// Profile text for the popup (bio, pronouns), or `None` when it could not be loaded.
+    Profile { user: u64, about: Option<String> },
+}
+
+/// Rows of the member list to subscribe to when row `first` is at the top of the view: the first
+/// 100 always (Discord expects it), plus the 100-row chunk in view and the next one.
+pub fn member_ranges(first: usize) -> Vec<[usize; 2]> {
+    let c = first / 100;
+    let mut v = vec![[0, 99]];
+    v.extend(
+        [c, c + 1]
+            .into_iter()
+            .filter(|k| *k > 0)
+            .map(|k| [k * 100, k * 100 + 99]),
+    );
+    v
 }
 
 pub struct Session {
     pub store: Store,
     rest: Rest,
+    /// Raw payloads for the gateway (subscriptions, presence).
+    gw: mpsc::UnboundedSender<String>,
+    member_ranges: Vec<[usize; 2]>,
+    /// User whose profile popup is open.
+    profile: Option<u64>,
     out: Option<Sink>,
     done: mpsc::UnboundedSender<Done>,
     pub guild: Option<u64>,
@@ -65,7 +87,11 @@ pub fn describe(e: &rest::Error) -> String {
 }
 
 impl Session {
-    pub fn new(rest: Rest, out: Option<Sink>) -> (Self, mpsc::UnboundedReceiver<Done>) {
+    pub fn new(
+        rest: Rest,
+        gw: mpsc::UnboundedSender<String>,
+        out: Option<Sink>,
+    ) -> (Self, mpsc::UnboundedReceiver<Done>) {
         let (done, rx) = mpsc::unbounded_channel();
         let auto_open = std::env::var("QUIETCORD_OPEN_CHANNEL")
             .ok()
@@ -73,6 +99,9 @@ impl Session {
         let s = Self {
             store: Store::default(),
             rest,
+            gw,
+            member_ranges: vec![],
+            profile: None,
             out,
             done,
             guild: None,
@@ -108,7 +137,17 @@ impl Session {
 
     pub fn on_ready(&mut self, r: Ready) {
         let reopen = self.channel;
+        let name = r
+            .user
+            .global_name
+            .clone()
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| r.user.username.clone());
         self.store.apply_ready(r);
+        self.emit(ui::Update::Me {
+            name,
+            status: self.store.my_status.clone(),
+        });
         if let Some(c) = self.auto_open.take() {
             if let Some(g) = self.store.guild_of(c) {
                 (self.guild, self.channel) = (g, None);
@@ -119,6 +158,7 @@ impl Session {
             self.channel = Some(c);
             self.store.open(c, self.guild);
             self.fetch(c, None);
+            self.subscribe_members(c, false);
         } else {
             self.emit(ui::Update::Status("Select a channel.".into()));
         }
@@ -141,6 +181,23 @@ impl Session {
             format!("# {title}")
         })));
         self.fetch(c, None);
+        self.subscribe_members(c, true);
+    }
+
+    /// Guild channels show a member list; it is subscribed for this channel only.
+    fn subscribe_members(&mut self, c: u64, announce: bool) {
+        let Some(g) = self.guild else {
+            self.store.close_members();
+            self.emit(ui::Update::MembersShown(false));
+            return;
+        };
+        let d = self.store.open_members(g);
+        if announce {
+            self.emit(ui::Update::MembersShown(true));
+        }
+        self.forward(&[d]);
+        self.member_ranges = member_ranges(0);
+        let _ = self.gw.send(subscribe_payload(g, c, &self.member_ranges));
     }
 
     fn fetch(&self, channel: u64, before: Option<u64>) {
@@ -177,7 +234,9 @@ impl Session {
             ui::Intent::SelectGuild(g) => {
                 (self.guild, self.channel) = (g, None);
                 self.store.close();
+                self.store.close_members();
                 self.emit(ui::Update::Chat(None));
+                self.emit(ui::Update::MembersShown(false));
                 self.emit(ui::Update::Status("Select a channel.".into()));
                 self.refresh();
             }
@@ -251,6 +310,44 @@ impl Session {
                 self.spawn(async move { rest.typing(channel).await });
             }
             ui::Intent::OpenLink(url) => crate::open::url(&url),
+            ui::Intent::MembersScrolled(first) => {
+                let (Some(g), Some(c)) = (self.guild, self.channel) else {
+                    return;
+                };
+                let r = member_ranges(first);
+                if r != self.member_ranges {
+                    self.member_ranges = r;
+                    let _ = self.gw.send(subscribe_payload(g, c, &self.member_ranges));
+                }
+            }
+            ui::Intent::SetStatus(st) => {
+                if !matches!(st.as_str(), "online" | "idle" | "dnd" | "invisible") {
+                    return;
+                }
+                // shortcut: op 3 sets this session's status only; the saved status lives in the protobuf
+                // settings (PATCH /users/@me/settings-proto/1), not implemented yet.
+                let _ = self.gw.send(presence_payload(&st));
+                self.store.my_status = st.clone();
+                let name = self.store.me_name().to_owned();
+                self.emit(ui::Update::Me { name, status: st });
+            }
+            ui::Intent::OpenProfile(user) => {
+                let Some(view) = view::profile(&self.store, self.guild, user, None) else {
+                    return;
+                };
+                self.profile = Some(user);
+                self.emit(ui::Update::Profile(Some(view)));
+                let (rest, done, guild) = (self.rest.clone(), self.done.clone(), self.guild);
+                tokio::spawn(async move {
+                    let about = rest
+                        .user_profile(user, guild)
+                        .await
+                        .ok()
+                        .and_then(|v| view::about(&v));
+                    let _ = done.send(Done::Profile { user, about });
+                });
+            }
+            ui::Intent::CloseProfile => self.profile = None,
         }
     }
 
@@ -291,6 +388,14 @@ impl Session {
                 }
             }
             Done::Failed(e) => self.emit(ui::Update::Notice(e)),
+            Done::Profile { user, about } => {
+                // Only if that popup is still the one open.
+                if self.profile == Some(user)
+                    && let Some(v) = view::profile(&self.store, self.guild, user, about)
+                {
+                    self.emit(ui::Update::Profile(Some(v)));
+                }
+            }
         }
     }
 
@@ -327,7 +432,7 @@ impl Session {
         }
         if diffs
             .iter()
-            .any(|d| !matches!(d, Diff::Messages(_) | Diff::Typing))
+            .any(|d| !matches!(d, Diff::Messages(_) | Diff::Typing | Diff::Members(_)))
         {
             self.refresh();
         }
@@ -346,6 +451,11 @@ impl Session {
                 Diff::Typing => self.emit(ui::Update::Typing(view::typing_text(
                     &self.store.typing_names(),
                 ))),
+                Diff::Members(m) => {
+                    if let Some(op) = view::member_op(&self.store, m) {
+                        self.emit(ui::Update::Members(op));
+                    }
+                }
                 _ => {}
             }
         }
@@ -381,6 +491,12 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranges() {
+        assert_eq!(member_ranges(0), [[0, 99], [100, 199]]);
+        assert_eq!(member_ranges(150), [[0, 99], [100, 199], [200, 299]]);
+    }
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::Mutex;
@@ -486,12 +602,29 @@ mod tests {
         let rest = Rest::new(&base, (*tls).clone(), Some("t".into())).unwrap();
         let updates = Arc::new(Mutex::new(Vec::<Update>::new()));
         let u = updates.clone();
+        let (gw, mut gw_rx) = mpsc::unbounded_channel();
         let (mut s, mut done) =
-            Session::new(rest, Some(Arc::new(move |x| u.lock().unwrap().push(x))));
+            Session::new(rest, gw, Some(Arc::new(move |x| u.lock().unwrap().push(x))));
         s.on_ready(ready());
 
         s.on_intent(ui::Intent::SelectGuild(Some(100)));
         s.on_intent(ui::Intent::SelectChannel(11));
+        // The member list of this channel is subscribed through the gateway.
+        let sub: serde_json::Value = serde_json::from_str(&gw_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(sub["op"], 37);
+        assert_eq!(
+            sub["d"]["subscriptions"]["100"]["channels"]["11"][0],
+            serde_json::json!([0, 99])
+        );
+        // Scrolling the member list widens the subscription once per 100-row chunk.
+        s.on_intent(ui::Intent::MembersScrolled(30));
+        assert!(gw_rx.try_recv().is_err(), "still inside the first chunk");
+        s.on_intent(ui::Intent::MembersScrolled(250));
+        let sub: serde_json::Value = serde_json::from_str(&gw_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            sub["d"]["subscriptions"]["100"]["channels"]["11"],
+            serde_json::json!([[0, 99], [200, 299], [300, 399]])
+        );
         let d = done.recv().await.unwrap();
         s.on_done(d);
 

@@ -100,13 +100,26 @@ fn start(
     mpsc::Receiver<Event>,
     tokio::task::JoinHandle<Result<(), Fatal>>,
 ) {
+    let (rx, _cmd, task) = start_with_commands(url);
+    std::mem::forget(_cmd); // keep the command channel open for tests that never send
+    (rx, task)
+}
+
+fn start_with_commands(
+    url: String,
+) -> (
+    mpsc::Receiver<Event>,
+    mpsc::UnboundedSender<String>,
+    tokio::task::JoinHandle<Result<(), Fatal>>,
+) {
+    let (ctx, crx) = mpsc::unbounded_channel();
     let (tx, rx) = mpsc::channel(16);
     let cfg = Config {
         token: "tok".into(),
         url,
         connector: None,
     };
-    (rx, tokio::spawn(run(cfg, tx)))
+    (rx, ctx, tokio::spawn(run(cfg, tx, crx)))
 }
 
 async fn next(rx: &mut mpsc::Receiver<Event>) -> Event {
@@ -221,4 +234,22 @@ async fn auth_failure_is_fatal() {
     };
     c.ws.close(Some(frame)).await.unwrap();
     assert_eq!(timeout(T, task).await.unwrap().unwrap(), Err(Fatal(4004)));
+}
+
+#[tokio::test]
+async fn commands_wait_for_ready_then_go_out() {
+    let (l, url, ready) = setup().await;
+    let (mut rx, cmd, _task) = start_with_commands(url);
+    // Queued before the session exists: must not be sent ahead of IDENTIFY.
+    cmd.send(r#"{"op":3,"d":{"status":"dnd"}}"#.into()).unwrap();
+    let mut c = Conn::accept(&l).await;
+    c.hello(45_000).await;
+    assert_eq!(c.recv(false).await["op"], 2, "IDENTIFY comes first");
+    c.send(&ready).await;
+    next(&mut rx).await;
+    let v = c.recv(false).await;
+    assert_eq!(
+        (v["op"].as_u64(), v["d"]["status"].as_str()),
+        (Some(3), Some("dnd"))
+    );
 }

@@ -1,11 +1,14 @@
 //! The single owner of client state. Fed raw gateway dispatches; answers UI queries.
 //! Only the events it handles are parsed; everything else is ignored without a parse.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use model::guild::{
     Channel, ChannelKind, Guild, Permissions, Ready, compute_permissions, snowflake,
+};
+use model::member::{
+    ListItem, ListOp, ListUpdate, Presence, PresenceEntry, ReadySupplemental, Status,
 };
 use model::message::{Attachment, Author as MsgAuthor, Embed, Emoji, Message, Reaction};
 use serde::Deserialize;
@@ -23,6 +26,30 @@ pub enum Diff {
     Messages(MsgDiff),
     /// Who is typing in the open channel changed.
     Typing,
+    /// The open member list changed.
+    Members(MemberDiff),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum MemberDiff {
+    Reset,
+    Set(usize),
+    Insert(usize),
+    Remove(usize),
+    /// Rows `start..=end` are no longer known.
+    Clear(usize, usize),
+}
+
+/// The lazily loaded member list of one guild channel. Only rows in subscribed ranges are held.
+#[derive(Debug, Default)]
+pub struct MemberList {
+    pub guild: u64,
+    /// Adopted from the first SYNC; updates for other lists are ignored.
+    list: Option<String>,
+    /// Rows in the whole list (group headers + members), known or not.
+    pub total: usize,
+    pub rows: BTreeMap<usize, ListItem>,
+    pub online: u32,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -88,6 +115,11 @@ pub struct Store {
     /// user id -> (expires, name), open channel only
     typing: HashMap<u64, (Instant, String)>,
     local_seq: u64,
+    members: Option<MemberList>,
+    /// Friends' / DM recipients' presence (guild-less).
+    presences: HashMap<u64, Presence>,
+    /// This session's status as Discord reports it: "online", "idle", "dnd" or "invisible".
+    pub my_status: String,
 }
 
 #[derive(Deserialize)]
@@ -225,6 +257,15 @@ impl Store {
             self.my_roles
                 .insert(g.id, roles.map(|m| m.roles.clone()).unwrap_or_default());
         }
+        self.my_status = r
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "all")
+            .or(r.sessions.first())
+            .map(|s| s.status.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "online".into());
+        self.add_presences(r.presences);
         self.guilds = r.guilds;
         self.dms = r.private_channels;
         self.sort_dms();
@@ -279,6 +320,18 @@ impl Store {
                     .map(|r| self.window_reaction(r, t.ends_with("ADD")))
                     .unwrap_or_default()
             }
+            "GUILD_MEMBER_LIST_UPDATE" => serde_json::from_str::<ListUpdate>(d)
+                .map(|u| self.member_list_update(u))
+                .unwrap_or_default(),
+            "PRESENCE_UPDATE" => serde_json::from_str::<PresenceEntry>(d)
+                .map(|p| self.presence_update(p))
+                .unwrap_or_default(),
+            "READY_SUPPLEMENTAL" => serde_json::from_str::<ReadySupplemental>(d)
+                .map(|r| {
+                    self.add_presences(r.merged_presences.friends);
+                    vec![Diff::Channels(None)]
+                })
+                .unwrap_or_default(),
             "TYPING_START" => serde_json::from_str::<Typing>(d)
                 .map(|t| self.typing_start(t))
                 .unwrap_or_default(),
@@ -820,6 +873,141 @@ impl Store {
     }
 }
 
+/// Member list and presence.
+impl Store {
+    fn add_presences(&mut self, list: Vec<PresenceEntry>) {
+        for p in list {
+            if let (Some(id), None) = (p.user_id(), p.guild_id) {
+                self.presences.insert(id, p.presence);
+            }
+        }
+    }
+
+    /// Status of a DM: the other person's, for one-to-one DMs only.
+    pub fn dm_status(&self, c: &Channel) -> Option<Status> {
+        match (c.kind, c.recipients.as_slice()) {
+            (ChannelKind::Dm, [r]) => Some(
+                self.presences
+                    .get(&r.id)
+                    .map_or(Status::Offline, |p| p.status),
+            ),
+            _ => None,
+        }
+    }
+
+    pub fn me_name(&self) -> &str {
+        &self.me_name
+    }
+
+    pub fn member_list(&self) -> Option<&MemberList> {
+        self.members.as_ref()
+    }
+
+    /// Start (or restart) the member list of a guild channel; rows arrive with the next SYNC.
+    pub fn open_members(&mut self, guild: u64) -> Diff {
+        self.members = Some(MemberList {
+            guild,
+            ..Default::default()
+        });
+        Diff::Members(MemberDiff::Reset)
+    }
+
+    pub fn close_members(&mut self) {
+        self.members = None;
+    }
+
+    /// Name colour: the highest-positioned coloured role among `roles`.
+    pub fn role_color(&self, guild: u64, roles: &[u64]) -> u32 {
+        let Some(g) = self.guilds.iter().find(|g| g.id == guild) else {
+            return 0;
+        };
+        g.roles
+            .iter()
+            .filter(|r| r.color != 0 && roles.contains(&r.id))
+            .max_by_key(|r| (r.position, r.id))
+            .map_or(0, |r| r.color)
+    }
+
+    fn presence_update(&mut self, p: PresenceEntry) -> Vec<Diff> {
+        let Some(user) = p.user_id() else {
+            return vec![];
+        };
+        let Some(guild) = p.guild_id else {
+            self.presences.insert(user, p.presence);
+            return vec![Diff::Channels(None)];
+        };
+        let Some(l) = self.members.as_mut().filter(|l| l.guild == guild) else {
+            return vec![];
+        };
+        let hit = l.rows.iter_mut().find_map(|(i, it)| {
+            let m = it.member.as_mut().filter(|m| m.user.id == user)?;
+            m.presence = p.presence.clone();
+            Some(*i)
+        });
+        hit.map(|i| vec![Diff::Members(MemberDiff::Set(i))])
+            .unwrap_or_default()
+    }
+
+    fn member_list_update(&mut self, u: ListUpdate) -> Vec<Diff> {
+        let Some(l) = self.members.as_mut().filter(|l| l.guild == u.guild_id) else {
+            return vec![];
+        };
+        match &l.list {
+            Some(id) if *id != u.id => return vec![],
+            None if !u.ops.iter().any(|o| matches!(o, ListOp::Sync { .. })) => return vec![],
+            _ => {}
+        }
+        l.list = Some(u.id);
+        l.online = u.online_count;
+        let mut out = vec![];
+        let mut total = l.total;
+        for op in u.ops {
+            match op {
+                ListOp::Sync { range, items } => {
+                    l.rows.retain(|i, _| *i < range[0] || *i > range[1]);
+                    for (k, it) in items.into_iter().enumerate() {
+                        l.rows.insert(range[0] + k, it);
+                    }
+                    out.push(MemberDiff::Reset);
+                }
+                ListOp::Update { index, item } => {
+                    l.rows.insert(index, item);
+                    out.push(MemberDiff::Set(index));
+                }
+                ListOp::Insert { index, item } => {
+                    let tail = l.rows.split_off(&index);
+                    l.rows.insert(index, item);
+                    l.rows.extend(tail.into_iter().map(|(k, v)| (k + 1, v)));
+                    total += 1;
+                    out.push(MemberDiff::Insert(index));
+                }
+                ListOp::Delete { index } => {
+                    let tail = l.rows.split_off(&index);
+                    l.rows.extend(
+                        tail.into_iter()
+                            .filter(|(k, _)| *k != index)
+                            .map(|(k, v)| (k - 1, v)),
+                    );
+                    total = total.saturating_sub(1);
+                    out.push(MemberDiff::Remove(index));
+                }
+                ListOp::Invalidate { range } => {
+                    l.rows.retain(|i, _| *i < range[0] || *i > range[1]);
+                    out.push(MemberDiff::Clear(range[0], range[1]));
+                }
+            }
+        }
+        // The groups give the true length. If the ops did not add up to it, resync the UI wholesale.
+        let real: usize = u.groups.iter().map(|g| 1 + g.count as usize).sum();
+        l.rows.retain(|i, _| *i < real);
+        l.total = real;
+        if total != real || out.contains(&MemberDiff::Reset) {
+            out = vec![MemberDiff::Reset];
+        }
+        out.into_iter().map(Diff::Members).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1161,5 +1349,144 @@ mod tests {
         // a page for a channel we left is dropped
         s.open(12, None);
         assert!(s.history(11, Some(2), vec![m(1, "z")]).is_empty());
+    }
+
+    fn list(ops: &str, groups: &str) -> String {
+        format!(
+            r#"{{"guild_id":"100","id":"everyone","online_count":3,"groups":{groups},"ops":{ops}}}"#
+        )
+    }
+
+    fn mem(id: u64, status: &str) -> String {
+        format!(
+            r#"{{"member":{{"user":{{"id":"{id}","username":"u{id}"}},"presence":{{"status":"{status}"}}}}}}"#
+        )
+    }
+
+    fn row_ids(s: &Store) -> Vec<String> {
+        let l = s.member_list().unwrap();
+        (0..l.total)
+            .map(|i| match l.rows.get(&i) {
+                Some(it) if it.group.is_some() => format!("[{}]", it.group.as_ref().unwrap().id),
+                Some(it) => it.member.as_ref().unwrap().user.id.to_string(),
+                None => "?".into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn member_list_ops() {
+        let mut s = store();
+        s.open_members(G);
+        // Updates before the first SYNC are not ours yet.
+        assert!(
+            s.dispatch(
+                "GUILD_MEMBER_LIST_UPDATE",
+                &list(
+                    &format!(
+                        r#"[{{"op":"UPDATE","index":0,"item":{}}}]"#,
+                        mem(9, "online")
+                    ),
+                    "[]"
+                )
+            )
+            .is_empty()
+        );
+        let sync = format!(
+            r#"[{{"op":"SYNC","range":[0,99],"items":[{{"group":{{"id":"online","count":2}}}},{},{},{{"group":{{"id":"offline","count":1}}}},{}]}}]"#,
+            mem(1, "online"),
+            mem(2, "idle"),
+            mem(3, "offline")
+        );
+        let groups = r#"[{"id":"online","count":2},{"id":"offline","count":1}]"#;
+        assert_eq!(
+            s.dispatch("GUILD_MEMBER_LIST_UPDATE", &list(&sync, groups)),
+            vec![Diff::Members(MemberDiff::Reset)]
+        );
+        assert_eq!(row_ids(&s), ["[online]", "1", "2", "[offline]", "3"]);
+        // 3 comes online: removed from offline, inserted into online. Indices shift as Discord sends them.
+        // The emptied offline group's header is deleted too.
+        let groups2 = r#"[{"id":"online","count":3}]"#;
+        let ops = format!(
+            r#"[{{"op":"DELETE","index":4}},{{"op":"DELETE","index":3}},{{"op":"INSERT","index":3,"item":{}}}]"#,
+            mem(3, "online")
+        );
+        assert_eq!(
+            s.dispatch("GUILD_MEMBER_LIST_UPDATE", &list(&ops, groups2)),
+            vec![
+                Diff::Members(MemberDiff::Remove(4)),
+                Diff::Members(MemberDiff::Remove(3)),
+                Diff::Members(MemberDiff::Insert(3))
+            ]
+        );
+        assert_eq!(row_ids(&s), ["[online]", "1", "2", "3"]);
+        // Ops that do not add up to the groups' length make the UI resync wholesale.
+        let bad = r#"[{"id":"online","count":9}]"#;
+        assert_eq!(
+            s.dispatch("GUILD_MEMBER_LIST_UPDATE", &list("[]", bad)),
+            vec![Diff::Members(MemberDiff::Reset)]
+        );
+        s.dispatch("GUILD_MEMBER_LIST_UPDATE", &list("[]", groups2));
+        // presence update for a listed member
+        assert_eq!(
+            s.dispatch(
+                "PRESENCE_UPDATE",
+                r#"{"user":{"id":"2"},"guild_id":"100","status":"dnd"}"#
+            ),
+            vec![Diff::Members(MemberDiff::Set(2))]
+        );
+        assert_eq!(
+            s.member_list().unwrap().rows[&2]
+                .member
+                .as_ref()
+                .unwrap()
+                .presence
+                .status,
+            Status::Dnd
+        );
+        // a different list id (another channel's list) is ignored
+        let other = format!(
+            r#"{{"guild_id":"100","id":"123","groups":[],"ops":[{{"op":"DELETE","index":1}}]}}"#
+        );
+        assert!(s.dispatch("GUILD_MEMBER_LIST_UPDATE", &other).is_empty());
+        // invalidate forgets rows
+        s.dispatch(
+            "GUILD_MEMBER_LIST_UPDATE",
+            &list(r#"[{"op":"INVALIDATE","range":[0,99]}]"#, groups2),
+        );
+        assert_eq!(row_ids(&s), ["?", "?", "?", "?"]);
+    }
+
+    #[test]
+    fn dm_presence_from_ready_and_updates() {
+        let mut s = store();
+        let dm = |s: &Store| {
+            s.dms()
+                .iter()
+                .find(|c| c.id == 20)
+                .map(|c| s.dm_status(c))
+                .unwrap()
+        };
+        assert_eq!(dm(&s), Some(Status::Offline));
+        assert_eq!(
+            s.dispatch("PRESENCE_UPDATE", r#"{"user":{"id":"2"},"status":"idle"}"#),
+            vec![Diff::Channels(None)]
+        );
+        assert_eq!(dm(&s), Some(Status::Idle));
+        s.dispatch(
+            "READY_SUPPLEMENTAL",
+            r#"{"merged_presences":{"friends":[{"user_id":"2","status":"dnd"}]}}"#,
+        );
+        assert_eq!(dm(&s), Some(Status::Dnd));
+        // group DMs have no single status
+        assert_eq!(
+            s.dms()
+                .iter()
+                .find(|c| c.id == 21)
+                .map(|c| s.dm_status(c))
+                .unwrap(),
+            None
+        );
+        assert_eq!(s.my_status, "online");
     }
 }

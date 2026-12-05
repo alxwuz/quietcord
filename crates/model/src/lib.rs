@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 pub mod guild;
+pub mod member;
 pub mod message;
 pub mod props;
 
