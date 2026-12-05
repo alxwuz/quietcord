@@ -61,3 +61,17 @@ New dependencies this milestone: none (only the `time` feature of tokio and two 
 
 Not measured: the composer focused (the platform's caret-blink timer wakes the UI ~2x/s while it is focused in an active window;
 the benchmark leaves it unfocused on purpose), a long scroll-back session, images (not implemented yet), a real GPU.
+
+## M4 (members, presence, profiles), CI runner, provisional
+
+Same two scenarios as M3. The channel-open run now also subscribes to and renders the member list
+(fake server: 1 000 members, 40 online; the client holds only the rows Discord sends for the visible ranges).
+
+| Date | Label | WS MB | Private MB | Peak MB | CPU % | Ctx/s | Threads |
+|---|---|---|---|---|---|---|---|
+| 2026-12-05 | M4 idle, no channel open (M3-comparable) | 28.9 | 7.6 | 29.0 | 0.000 | 0.00 | 6 |
+| 2026-12-05 | M4 idle, channel open: 50 messages + member list | 31.9 | 10.1 | 31.9 | 0.000 | 0.00 | 7 |
+
+vs M3: 28.8 -> 28.9 MB with no channel (noise); the member list adds ~0.9 MB to the channel-open case (31.0 -> 31.9).
+Release `quietcord.exe` 13.4 MB (M3: 13.1). New dependencies: none.
+The channel-open run shows 7 threads (M3: 5) with 0 context switches/s, i.e. parked OS/thread-pool workers; not investigated yet.
