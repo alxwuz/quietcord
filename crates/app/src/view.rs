@@ -7,7 +7,68 @@ use crate::clock;
 use crate::markdown::{self, Kind};
 use crate::store::{Entry, MemberDiff, MsgDiff, SendState, Store};
 use model::member::{ListItem, Status};
-use model::message::{Message, Reaction};
+use model::message::{Author, Message, Reaction};
+
+/// CDN origin; QUIETCORD_CDN overrides it (the fake gateway serves images for the benchmark).
+fn cdn() -> &'static str {
+    static C: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        std::env::var("QUIETCORD_CDN").unwrap_or_else(|_| "https://cdn.discordapp.com".into())
+    })
+}
+
+/// A user's picture at `size` px (a power of two); users without one get a default picture.
+pub fn avatar_url(u: &Author, size: u32) -> String {
+    match &u.avatar {
+        Some(h) => format!("{}/avatars/{}/{h}.png?size={size}", cdn(), u.id),
+        None => format!(
+            "{}/embed/avatars/{}.png?size={size}",
+            cdn(),
+            (u.id >> 22) % 6
+        ),
+    }
+}
+
+/// Largest thumbnail, in logical pixels.
+const THUMB: (u32, u32) = (320, 240);
+
+/// The first image attachment, else the first embed image. Only media-proxy copies are fetched:
+/// an embed's original URL is a third-party host that would see the user's IP.
+fn thumb(m: &Message) -> Option<ui::Thumb> {
+    let (src, open, w, h) = m
+        .attachments
+        .iter()
+        .filter(|a| a.is_image() && !a.proxy_url.is_empty())
+        .find_map(|a| Some((a.proxy_url.as_str(), a.url.as_str(), a.width?, a.height?)))
+        .or_else(|| {
+            m.embeds.iter().find_map(|e| {
+                let i = e.image.as_ref().or(e.thumbnail.as_ref())?;
+                Some((i.proxy_url.as_deref()?, i.url.as_str(), i.width?, i.height?))
+            })
+        })?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let k = (THUMB.0 as f32 / w as f32)
+        .min(THUMB.1 as f32 / h as f32)
+        .min(1.0);
+    let (dw, dh) = (
+        ((w as f32 * k) as u32).max(1),
+        ((h as f32 * k) as u32).max(1),
+    );
+    let sep = if src.contains('?') { '&' } else { '?' };
+    Some(ui::Thumb {
+        // Twice the display size covers high-DPI screens; the decoder scales to the exact size.
+        url: format!(
+            "{src}{sep}width={}&height={}",
+            (dw * 2).min(w),
+            (dh * 2).min(h)
+        ),
+        open: open.to_owned(),
+        width: dw,
+        height: dh,
+    })
+}
 
 pub fn guild_rows(s: &Store) -> Vec<GuildRow> {
     s.guilds()
@@ -158,6 +219,8 @@ pub fn message_row(s: &Store, guild: Option<u64>, e: &Entry) -> ui::MessageRow {
         },
         edited: m.edited_timestamp.is_some(),
         own: m.author.id == s.me,
+        avatar: avatar_url(&m.author, 64),
+        thumb: thumb(m),
     }
 }
 
@@ -202,6 +265,7 @@ fn member_row(s: &Store, guild: u64, it: &ListItem) -> Option<ui::MemberRow> {
             sub: String::new(),
             status: ui::Status::Offline,
             color: 0,
+            avatar: String::new(),
         });
     }
     let m = it.member.as_ref()?;
@@ -212,6 +276,7 @@ fn member_row(s: &Store, guild: u64, it: &ListItem) -> Option<ui::MemberRow> {
         sub: m.presence.activity_line().unwrap_or_default(),
         status: status(m.presence.status),
         color: s.role_color(guild, &m.roles),
+        avatar: avatar_url(&m.user, 64),
     })
 }
 
@@ -261,6 +326,7 @@ pub fn profile(
         activity: m.presence.activity_line().unwrap_or_default(),
         roles: roles.join(", "),
         about: about.unwrap_or_default(),
+        avatar: avatar_url(&m.user, 128),
     })
 }
 
@@ -347,6 +413,35 @@ mod tests {
         assert_eq!(
             (rows[0].id, rows[0].title.as_str(), rows[0].unread),
             (Some(20), "bob", true)
+        );
+    }
+
+    #[test]
+    fn image_urls() {
+        let m: Message = serde_json::from_value(serde_json::json!({
+            "id":"1","channel_id":"2","content":"","timestamp":"",
+            "author":{"id":"4194304","username":"a"},
+            "attachments":[
+                {"filename":"a.zip","size":1,"url":"u","proxy_url":"p"},
+                {"filename":"cat.png","size":1,"url":"https://cdn/cat.png","proxy_url":"https://media/cat.png?ex=1",
+                 "content_type":"image/png","width":1280,"height":720}],
+            "embeds":[{"image":{"url":"https://third.party/x.png","width":10,"height":10}}]
+        }))
+        .unwrap();
+        assert_eq!(
+            avatar_url(&m.author, 64),
+            "https://cdn.discordapp.com/embed/avatars/1.png?size=64"
+        );
+        let t = thumb(&m).unwrap();
+        assert_eq!((t.width, t.height), (320, 180));
+        assert_eq!(t.url, "https://media/cat.png?ex=1&width=640&height=360");
+        assert_eq!(t.open, "https://cdn/cat.png");
+        let mut m = m;
+        m.attachments.clear();
+        assert_eq!(
+            thumb(&m),
+            None,
+            "no proxy copy: never fetch the third-party original"
         );
     }
 

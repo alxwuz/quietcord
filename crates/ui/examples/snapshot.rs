@@ -31,7 +31,24 @@ fn row(id: u64, author: &str, body: &str) -> MessageRow {
         state: SendState::Sent,
         edited: false,
         own: author == "me",
+        avatar: format!("avatar:{author}"),
+        thumb: None,
     }
+}
+
+/// Stand-in pixels for a requested image: a diagonal gradient seeded by the URL.
+fn fake_pixels(url: &str, w: u32, h: u32) -> (u32, u32, Vec<u8>) {
+    let seed = url
+        .bytes()
+        .fold(7u8, |a, b| a.wrapping_mul(31).wrapping_add(b));
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let t = ((x + y) * 255 / (w + h).max(1)) as u8;
+            px.extend_from_slice(&[seed, t, 255 - t, 255]);
+        }
+    }
+    (w, h, px)
 }
 
 fn main() {
@@ -43,7 +60,14 @@ fn main() {
         .and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?)));
     let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(P(win.clone()))).unwrap();
-    let w = window(|i| println!("intent: {i:?}"));
+    let wanted = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let ww = wanted.clone();
+    let w = window(move |i| {
+        if let Intent::NeedImage { url, width, height } = &i {
+            ww.borrow_mut().push((url.clone(), *width, *height));
+        }
+        println!("intent: {i:?}");
+    });
     let (width, height) = (1000u32, 700u32);
     win.set_size(PhysicalSize::new(width, height));
     apply(
@@ -106,6 +130,12 @@ fn main() {
     rows[2].reply = "alice: hello world".into();
     rows[2].reactions = "👍 2 · 🎉 1".into();
     rows[3].extras = "📎 report.pdf (12 KB)".into();
+    rows[1].thumb = Some(Thumb {
+        url: "thumb:cat.png".into(),
+        open: "https://cdn.example/cat.png".into(),
+        width: 240,
+        height: 135,
+    });
     let mut sending = row(0, "me", "sending now");
     sending.state = SendState::Sending;
     sending.key = "n1".into();
@@ -145,6 +175,7 @@ fn main() {
         sub: sub.into(),
         status,
         color,
+        avatar: format!("avatar:{name}"),
     };
     let h = |name: &str| MemberRow {
         id: 0,
@@ -153,6 +184,7 @@ fn main() {
         sub: String::new(),
         status: Status::Offline,
         color: 0,
+        avatar: String::new(),
     };
     // 50 000 rows in the list, 7 loaded (the rest render as placeholders).
     apply(
@@ -193,11 +225,30 @@ fn main() {
                 activity: "Playing Factorio".into(),
                 roles: "Admins, Rustaceans".into(),
                 about: "she/her\nWrites a Discord client in her spare time.".into(),
+                avatar: "avatar:alice-big".into(),
             })),
         );
     }
     w.show().unwrap();
     let mut buf = vec![Rgb8Pixel::default(); (width * height) as usize];
+    for _ in 0..2 {
+        slint::platform::update_timers_and_animations();
+        win.draw_if_needed(|r| {
+            r.render(&mut buf, width as usize);
+        });
+    }
+    // Answer the image requests the visible rows made (unless NOIMG), then draw again.
+    if std::env::var("NOIMG").is_err() {
+        for (url, iw, ih) in wanted.borrow_mut().drain(..) {
+            apply(
+                &w,
+                Update::Image {
+                    pixels: Some(fake_pixels(&url, iw, ih)),
+                    url,
+                },
+            );
+        }
+    }
     for _ in 0..2 {
         slint::platform::update_timers_and_animations();
         win.draw_if_needed(|r| {

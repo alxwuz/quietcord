@@ -21,8 +21,19 @@ export struct GuildItem { name: string, initial: string, unread: bool, mentions:
 // status: -1 none, 0 offline, 1 online, 2 idle, 3 do not disturb
 export struct ChannelItem { title: string, kind: int, unread: bool, mentions: int, selected: bool, status: int }
 // known: false = a row Discord has not sent (outside the subscribed ranges)
-export struct MemberItem { header: bool, known: bool, name: string, sub: string, status: int, has-color: bool, color: color }
-export struct ProfileItem { name: string, username: string, status: int, activity: string, roles: string, about: string }
+export struct MemberItem { header: bool, known: bool, name: string, sub: string, status: int, has-color: bool, color: color, avatar: image, avatar-url: string }
+export struct ProfileItem { name: string, username: string, status: int, activity: string, roles: string, about: string, avatar: image, avatar-url: string }
+
+// A round picture; grey until its image arrives.
+component Avatar inherits Rectangle {
+    in property <image> source;
+    width: 36px;
+    height: self.width;
+    border-radius: self.width / 2;
+    clip: true;
+    background: Theme.hover;
+    Image { width: parent.width; height: parent.height; source: root.source; }
+}
 
 component StatusDot inherits Rectangle {
     in property <int> status;
@@ -39,9 +50,12 @@ global Names {
 }
 
 // state: 0 sent, 1 sending, 2 failed
+// Images are loaded only for rows on screen: a row asks for its `*-url`s while their image is empty.
 export struct MessageItem {
     author: string, time: string, body: styled-text, reply: string,
     extras: string, reactions: string, state: int, edited: bool, own: bool,
+    avatar: image, avatar-url: string,
+    thumb: image, thumb-url: string, thumb-open: string, thumb-w: length, thumb-h: length,
 }
 
 component Badge inherits Rectangle {
@@ -131,13 +145,24 @@ component MessageRowView inherits TouchArea {
     callback react;
     callback discard;
     callback link(string);
+    // url and the size it is shown at, in physical pixels
+    callback need-image(string, int, int);
+    function want() {
+        if item.avatar-url != "" && item.avatar.width == 0 { root.need-image(item.avatar-url, round(36px / 1phx), round(36px / 1phx)); }
+        if item.thumb-url != "" && item.thumb.width == 0 { root.need-image(item.thumb-url, round(item.thumb-w / 1phx), round(item.thumb-h / 1phx)); }
+    }
+    init => { want(); }
+    changed item => { want(); }
     private property <bool> hovered: root.has-hover;
     accessible-role: list-item;
     accessible-label: item.author + ", " + item.time + (item.state == 1 ? ", sending" : item.state == 2 ? ", failed to send" : "");
     Rectangle { background: root.hovered ? #2e3035 : transparent; }
-    VerticalLayout {
-        padding-left: 16px; padding-right: 16px; padding-top: 6px; padding-bottom: 6px; spacing: 2px;
-        opacity: item.state == 1 ? 0.6 : 1.0;
+    HorizontalLayout {
+      padding-left: 16px; padding-right: 16px; padding-top: 6px; padding-bottom: 6px; spacing: 12px;
+      opacity: item.state == 1 ? 0.6 : 1.0;
+      VerticalLayout { alignment: start; padding-top: 2px; Avatar { source: item.avatar; } }
+      VerticalLayout {
+        spacing: 2px;
         if item.reply != "": Text { text: "↩ " + item.reply; color: Theme.muted; font-size: 12px; overflow: elide; }
         HorizontalLayout {
             spacing: 8px;
@@ -154,6 +179,18 @@ component MessageRowView inherits TouchArea {
             selectable: true;
             link-clicked(l) => { root.link(l); }
         }
+        if item.thumb-url != "": HorizontalLayout {
+            alignment: start;
+            Rectangle {
+                width: item.thumb-w; height: item.thumb-h; border-radius: 4px; clip: true;
+                background: Theme.composer;
+                accessible-role: button;
+                accessible-label: "Open image";
+                accessible-action-default => { root.link(item.thumb-open); }
+                Image { width: parent.width; height: parent.height; source: item.thumb; }
+                TouchArea { mouse-cursor: pointer; clicked => { root.link(item.thumb-open); } }
+            }
+        }
         if item.extras != "": Text { text: item.extras; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
         if item.reactions != "": Text { text: item.reactions; color: Theme.text; font-size: 13px; wrap: word-wrap; }
         if item.state == 2: Rectangle {
@@ -163,6 +200,7 @@ component MessageRowView inherits TouchArea {
             Text { text: "Failed to send. Click to remove."; color: Theme.danger; font-size: 12px; width: parent.width; horizontal-alignment: left; }
             TouchArea { clicked => { root.discard(); } }
         }
+      }
     }
     bar := Rectangle {
         visible: root.hovered && root.item.state == 0;
@@ -183,6 +221,12 @@ component MessageRowView inherits TouchArea {
 
 component MemberRowView inherits TouchArea {
     in property <MemberItem> item;
+    callback need-image(string, int, int);
+    function want() {
+        if item.avatar-url != "" && item.avatar.width == 0 { root.need-image(item.avatar-url, round(32px / 1phx), round(32px / 1phx)); }
+    }
+    init => { want(); }
+    changed item => { want(); }
     height: 40px; // fixed: the app maps scroll position to row index with it
     enabled: item.known && !item.header;
     accessible-role: list-item;
@@ -195,7 +239,13 @@ component MemberRowView inherits TouchArea {
     if !item.known: Rectangle { x: 16px; width: 120px; height: 10px; border-radius: 5px; background: Theme.hover; }
     if item.known && !item.header: HorizontalLayout {
         padding-left: 16px; padding-right: 8px; spacing: 10px;
-        VerticalLayout { alignment: center; StatusDot { status: item.status; } }
+        VerticalLayout { alignment: center; Rectangle {
+            width: 32px; height: 32px;
+            Avatar { width: 32px; source: item.avatar; opacity: item.status == 0 ? 0.5 : 1.0; }
+            // status dot on a ring cut out of the avatar, like the official client
+            Rectangle { x: 20px; y: 20px; width: 14px; height: 14px; border-radius: 7px; background: Theme.side;
+                StatusDot { status: item.status; } }
+        } }
         VerticalLayout {
             alignment: center;
             Text {
@@ -229,6 +279,14 @@ export component MainWindow inherits Window {
     in property <int> banner-kind;
     in property <string> banner;
     in property <string> notice;
+    // the file to send with the next message, as "📎 name (size)", or empty
+    in property <string> attachment;
+    callback attach;
+    callback clear-attachment;
+    callback need-image(string, int, int);
+    changed profile => {
+        if root.profile.avatar-url != "" && root.profile.avatar.width == 0 { root.need-image(root.profile.avatar-url, round(64px / 1phx), round(64px / 1phx)); }
+    }
     in-out property <string> draft <=> input.text;
     out property <bool> at-bottom: list.content-y >= -(list.content-height - list.visible-height) - 4px;
     callback row-reply(int);
@@ -354,6 +412,7 @@ export component MainWindow inherits Window {
                         react => { root.row-react(i); }
                         discard => { root.row-discard(i); }
                         link(l) => { root.open-link(l); }
+                        need-image(u, w, h) => { root.need-image(u, w, h); }
                     }
                 }
                 Text {
@@ -381,6 +440,14 @@ export component MainWindow inherits Window {
                                 font-size: 12px;
                                 overflow: elide;
                             }
+                            if root.attachment != "": HorizontalLayout {
+                                spacing: 4px; alignment: start;
+                                Text { text: root.attachment; color: Theme.text; font-size: 13px; vertical-alignment: center; overflow: elide; }
+                                Action { label: "Remove attachment"; glyph: "✕"; clicked => { root.clear-attachment(); } }
+                            }
+                            HorizontalLayout {
+                            spacing: 8px;
+                            VerticalLayout { alignment: start; Action { label: "Attach a file"; glyph: "+"; clicked => { root.attach(); } } }
                             Rectangle {
                                 height: min(max(input.preferred-height, 24px), 140px);
                                 clip: true;
@@ -403,6 +470,7 @@ export component MainWindow inherits Window {
                                     }
                                 }
                             }
+                            }
                         }
                     }
                     }
@@ -414,7 +482,11 @@ export component MainWindow inherits Window {
             background: Theme.side;
             ListView {
                 changed content-y => { root.members-scrolled(floor(-self.content-y / 40px)); }
-                for m[i] in root.members: MemberRowView { item: m; clicked => { root.member-clicked(i); } }
+                for m[i] in root.members: MemberRowView {
+                    item: m;
+                    clicked => { root.member-clicked(i); }
+                    need-image(u, w, h) => { root.need-image(u, w, h); }
+                }
             }
         }
     }
@@ -452,8 +524,14 @@ export component MainWindow inherits Window {
             card := VerticalLayout {
                 padding: 16px; spacing: 6px;
                 HorizontalLayout {
-                    spacing: 8px;
-                    Text { text: root.profile.name; color: Theme.bright; font-size: 18px; font-weight: 700; overflow: elide; horizontal-stretch: 1; }
+                    spacing: 12px;
+                    Avatar {
+                        width: 64px; source: root.profile.avatar;
+                    }
+                    VerticalLayout { alignment: center; spacing: 2px; horizontal-stretch: 1;
+                        Text { text: root.profile.name; color: Theme.bright; font-size: 18px; font-weight: 700; overflow: elide; }
+                        Text { text: root.profile.username; color: Theme.muted; font-size: 13px; }
+                    }
                     Rectangle {
                         width: 24px; height: 24px; border-radius: 4px;
                         background: cx.has-hover ? Theme.hover : transparent;
@@ -463,7 +541,6 @@ export component MainWindow inherits Window {
                         cx := TouchArea { clicked => { root.close-profile(); } }
                     }
                 }
-                Text { text: root.profile.username; color: Theme.muted; font-size: 13px; }
                 HorizontalLayout {
                     spacing: 8px; alignment: start;
                     VerticalLayout { alignment: center; StatusDot { status: root.profile.status; } }

@@ -19,6 +19,9 @@ pub struct Author {
     pub global_name: Option<String>,
     #[serde(default)]
     pub bot: bool,
+    /// Avatar hash; `None` means the default avatar.
+    #[serde(default)]
+    pub avatar: Option<String>,
 }
 
 impl Author {
@@ -30,7 +33,7 @@ impl Author {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 pub struct Attachment {
     #[serde(default)]
     pub filename: String,
@@ -40,6 +43,37 @@ pub struct Attachment {
     pub url: String,
     #[serde(default)]
     pub content_type: Option<String>,
+    /// Media-proxy URL (resizable with `width`/`height` query parameters).
+    #[serde(default)]
+    pub proxy_url: String,
+    /// Set for images and videos.
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+}
+
+impl Attachment {
+    pub fn is_image(&self) -> bool {
+        self.width.is_some()
+            && self.height.is_some()
+            && self
+                .content_type
+                .as_deref()
+                .is_some_and(|t| t.starts_with("image/"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct EmbedMedia {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
@@ -50,6 +84,10 @@ pub struct Embed {
     pub description: Option<String>,
     #[serde(default)]
     pub url: Option<String>,
+    #[serde(default)]
+    pub image: Option<EmbedMedia>,
+    #[serde(default)]
+    pub thumbnail: Option<EmbedMedia>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]

@@ -22,6 +22,10 @@ const REACTION: &str = "👍";
 const TYPING_EVERY: Duration = Duration::from_secs(8);
 /// Messages arriving in the open channel are acknowledged in one call per this interval.
 const ACK_AFTER: Duration = Duration::from_secs(2);
+/// Images downloaded and decoded at once; more wait their turn.
+const IMAGE_JOBS: usize = 4;
+/// Largest image download accepted.
+const MAX_IMAGE: usize = 8 << 20;
 
 /// Result of a spawned REST call.
 pub enum Done {
@@ -72,6 +76,7 @@ pub struct Session {
     pending_ack: Option<(u64, u64)>,
     ack_due: Option<Instant>,
     auto_open: Option<u64>,
+    image_jobs: Arc<tokio::sync::Semaphore>,
 }
 
 pub fn describe(e: &rest::Error) -> String {
@@ -81,6 +86,7 @@ pub fn describe(e: &rest::Error) -> String {
         }
         rest::Error::Status(403, _) => "You don't have permission to do that here.".into(),
         rest::Error::Status(404, _) => "That message or channel no longer exists.".into(),
+        rest::Error::Status(413, _) => "That file is too large for your account.".into(),
         rest::Error::Status(c, _) => format!("Discord refused the request ({c})."),
         rest::Error::Http(_) => "Network error. Check your connection.".into(),
     }
@@ -110,6 +116,7 @@ impl Session {
             pending_ack: None,
             ack_due: None,
             auto_open,
+            image_jobs: Arc::new(tokio::sync::Semaphore::new(IMAGE_JOBS)),
         };
         (s, rx)
     }
@@ -244,16 +251,45 @@ impl Session {
                 self.open(c);
                 self.refresh();
             }
-            ui::Intent::Send { text, reply_to } => {
+            ui::Intent::Send {
+                text,
+                reply_to,
+                file,
+            } => {
                 let Some(channel) = self.channel else { return };
-                let Some((nonce, diffs)) = self.store.begin_send(&text, reply_to) else {
+                let meta = file.as_ref().map(|p| {
+                    let name = p.file_name().unwrap_or_default().to_string_lossy();
+                    (
+                        name.into_owned(),
+                        std::fs::metadata(p).map_or(0, |m| m.len()),
+                    )
+                });
+                let Some((nonce, diffs)) = self.store.begin_send(&text, reply_to, meta.clone())
+                else {
                     return;
                 };
                 self.forward(&diffs);
                 let (rest, done) = (self.rest.clone(), self.done.clone());
                 tokio::spawn(async move {
+                    let upload = match (file, meta) {
+                        (Some(p), Some((name, _))) => {
+                            match tokio::task::spawn_blocking(move || std::fs::read(p)).await {
+                                Ok(Ok(d)) if d.len() as u64 <= ui::MAX_UPLOAD => Some((name, d)),
+                                _ => {
+                                    let result = Err("Couldn't read that file.".to_owned());
+                                    let _ = done.send(Done::Sent {
+                                        channel,
+                                        nonce,
+                                        result,
+                                    });
+                                    return;
+                                }
+                            }
+                        }
+                        _ => None,
+                    };
                     let result = rest
-                        .send_message(channel, &text, reply_to, &nonce)
+                        .send_message(channel, &text, reply_to, &nonce, upload)
                         .await
                         .map_err(|e| describe(&e));
                     let _ = done.send(Done::Sent {
@@ -310,6 +346,23 @@ impl Session {
                 self.spawn(async move { rest.typing(channel).await });
             }
             ui::Intent::OpenLink(url) => crate::open::url(&url),
+            ui::Intent::NeedImage { url, width, height } => {
+                let Some(out) = self.out.clone() else { return };
+                let (rest, jobs) = (self.rest.clone(), self.image_jobs.clone());
+                tokio::spawn(async move {
+                    let _turn = jobs.acquire_owned().await;
+                    let pixels = match rest.media(&url, MAX_IMAGE).await {
+                        Ok(data) => tokio::task::spawn_blocking(move || {
+                            crate::image::decode(&data, width, height)
+                        })
+                        .await
+                        .ok()
+                        .flatten(),
+                        Err(_) => None,
+                    };
+                    out(ui::Update::Image { url, pixels });
+                });
+            }
             ui::Intent::MembersScrolled(first) => {
                 let (Some(g), Some(c)) = (self.guild, self.channel) else {
                     return;
@@ -648,6 +701,7 @@ mod tests {
         s.on_intent(ui::Intent::Send {
             text: "hello".into(),
             reply_to: None,
+            file: None,
         });
         let r = rows();
         assert_eq!((r.len(), r[50].state), (51, SendState::Sending));

@@ -7,7 +7,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
 
 use slint::{ComponentHandle, Model, ModelNotify, ModelRc, ModelTracker, VecModel};
 
@@ -60,6 +61,8 @@ pub struct MemberRow {
     pub status: Status,
     /// Name colour (RGB), 0 = default.
     pub color: u32,
+    /// Image URL, or empty.
+    pub avatar: String,
 }
 
 /// Edits of the member list. Indices are positions in the whole list, most of which is never loaded.
@@ -85,6 +88,7 @@ pub struct ProfileRow {
     pub roles: String,
     /// Pronouns and bio, once loaded.
     pub about: String,
+    pub avatar: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +119,21 @@ pub struct MessageRow {
     pub state: SendState,
     pub edited: bool,
     pub own: bool,
+    /// Image URL of the author's picture, or empty.
+    pub avatar: String,
+    pub thumb: Option<Thumb>,
+}
+
+/// An image shown in a message (the first image attachment or embed image).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thumb {
+    /// A copy sized for display.
+    pub url: String,
+    /// What a click opens.
+    pub open: String,
+    /// Display size in logical pixels (known up front, so rows never jump when it loads).
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,6 +174,11 @@ pub enum Update {
     /// Which guild button is highlighted; `None` = the DM home button.
     SelectedGuild(Option<u64>),
     Status(String),
+    /// A requested image as (width, height, RGBA bytes); `None` if it could not be loaded.
+    Image {
+        url: String,
+        pixels: Option<(u32, u32, Vec<u8>)>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +189,7 @@ pub enum Intent {
     Send {
         text: String,
         reply_to: Option<u64>,
+        file: Option<PathBuf>,
     },
     Edit {
         id: u64,
@@ -186,6 +211,84 @@ pub enum Intent {
     CloseProfile,
     /// "online", "idle", "dnd" or "invisible".
     SetStatus(String),
+    /// A row on screen shows this image; `width`×`height` physical pixels. Asked once per URL.
+    NeedImage {
+        url: String,
+        width: u32,
+        height: u32,
+    },
+}
+
+/// Largest file the attach button accepts (the server enforces the account's real limit).
+pub const MAX_UPLOAD: u64 = 25 << 20;
+/// Decoded images kept for reuse. Rows on screen hold their own references, so this bounds
+/// only what is kept for rows that come back into view.
+const IMAGE_BUDGET: usize = 8 << 20;
+
+#[derive(Default)]
+struct Images {
+    /// `None`: requested and not arrived, or failed. shortcut: failures are not retried until evicted.
+    map: HashMap<String, Option<slint::Image>>,
+    /// Loaded entries, oldest first, for eviction.
+    order: VecDeque<(String, usize)>,
+    bytes: usize,
+}
+
+thread_local! { static IMAGES: RefCell<Images> = RefCell::default(); }
+
+fn cached(url: &str) -> slint::Image {
+    IMAGES
+        .with(|c| c.borrow().map.get(url).cloned().flatten())
+        .unwrap_or_default()
+}
+
+/// Store an arrived image and put it in every row that shows it.
+fn image_arrived(w: &MainWindow, url: String, pixels: Option<(u32, u32, Vec<u8>)>) {
+    let img = pixels
+        .filter(|(w, h, px)| px.len() == (*w as usize) * (*h as usize) * 4)
+        .map(|(w, h, px)| {
+            slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(&px, w, h))
+        });
+    IMAGES.with(|c| {
+        let mut c = c.borrow_mut();
+        c.map.insert(url.clone(), img.clone());
+        if let Some(i) = &img {
+            let n = (i.size().width * i.size().height * 4) as usize;
+            c.bytes += n;
+            c.order.push_back((url.clone(), n));
+            while c.bytes > IMAGE_BUDGET {
+                let Some((old, n)) = c.order.pop_front() else {
+                    break;
+                };
+                c.bytes -= n;
+                c.map.remove(&old);
+            }
+        }
+    });
+    let Some(img) = img else { return };
+    if let Some(m) = IDS.with(|i| i.borrow().messages.clone()) {
+        for i in 0..m.row_count() {
+            let Some(mut r) = m.row_data(i) else { continue };
+            let (a, t) = (r.avatar_url == url, r.thumb_url == url);
+            if a {
+                r.avatar = img.clone();
+            }
+            if t {
+                r.thumb = img.clone();
+            }
+            if a || t {
+                m.set_row_data(i, r);
+            }
+        }
+    }
+    if let Some(m) = IDS.with(|i| i.borrow().members.clone()) {
+        m.set_avatar(&url, &img);
+    }
+    let mut p = w.get_profile();
+    if p.avatar_url == url {
+        p.avatar = img;
+        w.set_profile(p);
+    }
 }
 
 fn status_int(s: Status) -> i32 {
@@ -210,6 +313,8 @@ fn member_item(r: &MemberRow) -> MemberItem {
             (r.color >> 8) as u8,
             r.color as u8,
         ),
+        avatar: cached(&r.avatar),
+        avatar_url: r.avatar.as_str().into(),
     }
 }
 
@@ -296,6 +401,19 @@ impl MemberModel {
         }
     }
 
+    fn set_avatar(&self, url: &str, img: &slint::Image) {
+        let mut changed = vec![];
+        for (i, r) in self.rows.borrow_mut().iter_mut() {
+            if r.1.avatar_url == url {
+                r.1.avatar = img.clone();
+                changed.push(*i);
+            }
+        }
+        for i in changed {
+            self.notify.row_changed(i);
+        }
+    }
+
     fn id(&self, i: usize) -> Option<u64> {
         self.rows
             .borrow()
@@ -333,6 +451,8 @@ struct Ids {
     reply_to: Option<u64>,
     editing: Option<u64>,
     deleting: Option<u64>,
+    /// File to send with the next message.
+    file: Option<PathBuf>,
     /// Scroll-to-top fires while a freshly opened list is still settling; ignore it until then.
     older_after: Option<Instant>,
     messages: Option<Rc<VecModel<MessageItem>>>,
@@ -354,6 +474,23 @@ fn item(r: &MessageRow) -> MessageItem {
         state: r.state as i32,
         edited: r.edited,
         own: r.own,
+        avatar: cached(&r.avatar),
+        avatar_url: r.avatar.as_str().into(),
+        thumb: r.thumb.as_ref().map(|t| cached(&t.url)).unwrap_or_default(),
+        thumb_url: r
+            .thumb
+            .as_ref()
+            .map(|t| t.url.as_str())
+            .unwrap_or("")
+            .into(),
+        thumb_open: r
+            .thumb
+            .as_ref()
+            .map(|t| t.open.as_str())
+            .unwrap_or("")
+            .into(),
+        thumb_w: r.thumb.as_ref().map_or(0.0, |t| t.width as f32),
+        thumb_h: r.thumb.as_ref().map_or(0.0, |t| t.height as f32),
     }
 }
 
@@ -446,7 +583,12 @@ fn apply(w: &MainWindow, u: Update) {
             if let Some(m) = IDS.with(|i| i.borrow().messages.clone()) {
                 m.set_vec(vec![]);
             }
-            IDS.with(|i| i.borrow_mut().metas.clear());
+            IDS.with(|i| {
+                let mut i = i.borrow_mut();
+                i.metas.clear();
+                i.file = None;
+            });
+            w.set_attachment("".into());
             w.set_draft("".into());
             IDS.with(|i| {
                 i.borrow_mut().older_after = Some(Instant::now() + Duration::from_millis(500))
@@ -473,6 +615,8 @@ fn apply(w: &MainWindow, u: Update) {
                     activity: p.activity.into(),
                     roles: p.roles.into(),
                     about: p.about.into(),
+                    avatar: cached(&p.avatar),
+                    avatar_url: p.avatar.into(),
                 });
                 w.set_profile_open(true);
             }
@@ -529,6 +673,7 @@ fn apply(w: &MainWindow, u: Update) {
             w.set_home_selected(g.is_none());
         }
         Update::Status(s) => w.set_status(s.into()),
+        Update::Image { url, pixels } => image_arrived(w, url, pixels),
     }
 }
 
@@ -548,6 +693,43 @@ fn sync<T: Clone + PartialEq + 'static>(cur: &ModelRc<T>, items: Vec<T>) -> Opti
         return None;
     }
     Some(ModelRc::new(VecModel::from(items)))
+}
+
+/// "1.2 MB", "340 KB", "12 B".
+pub fn human_size(n: u64) -> String {
+    match n {
+        0..1024 => format!("{n} B"),
+        1024..1_048_576 => format!("{} KB", n / 1024),
+        _ => format!("{:.1} MB", n as f64 / 1_048_576.0),
+    }
+}
+
+/// The system's open-file dialog, owned by the active window so the app waits for it.
+#[cfg(windows)]
+fn pick_file() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+    let mut buf = [0u16; 4096];
+    // SAFETY: OPENFILENAMEW is plain data; zeroed is its documented "unset" state.
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = unsafe { GetActiveWindow() };
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+    // SAFETY: ofn points at buf, which outlives the call.
+    if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+        return None;
+    }
+    let n = buf.iter().position(|&c| c == 0)?;
+    Some(std::ffi::OsString::from_wide(&buf[..n]).into())
+}
+
+/// No dialog off Windows; the path comes from QUIETCORD_PICK (for the headless harness).
+#[cfg(not(windows))]
+fn pick_file() -> Option<PathBuf> {
+    std::env::var_os("QUIETCORD_PICK").map(Into::into)
 }
 
 /// First letters of up to two words: "My Server" -> "MS".
@@ -692,9 +874,9 @@ fn wire(w: &MainWindow, on_intent: Rc<dyn Fn(Intent)>) {
     let (f, wk) = (on_intent.clone(), weak.clone());
     w.on_send(move |text| {
         let Some(w) = wk.upgrade() else { return };
-        let (reply_to, editing, deleting) = IDS.with(|s| {
+        let (reply_to, editing, deleting, has_file) = IDS.with(|s| {
             let s = s.borrow();
-            (s.reply_to, s.editing, s.deleting)
+            (s.reply_to, s.editing, s.deleting, s.file.is_some())
         });
         let text = text.to_string();
         if let Some(id) = deleting {
@@ -704,13 +886,61 @@ fn wire(w: &MainWindow, on_intent: Rc<dyn Fn(Intent)>) {
                 return; // an empty edit would be a delete; keep the banner so the user sees nothing happened
             }
             f(Intent::Edit { id, text });
-        } else if !text.trim().is_empty() {
-            f(Intent::Send { text, reply_to });
+        } else if !text.trim().is_empty() || has_file {
+            let file = IDS.with(|s| s.borrow_mut().file.take());
+            w.set_attachment("".into());
+            f(Intent::Send {
+                text,
+                reply_to,
+                file,
+            });
         } else {
             return;
         }
         clear_compose(&w);
         w.set_draft("".into());
+    });
+    let wk = weak.clone();
+    w.on_attach(move || {
+        let (Some(w), Some(path)) = (wk.upgrade(), pick_file()) else {
+            return;
+        };
+        let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+        if size > MAX_UPLOAD {
+            w.set_notice(format!("Files over {} MB can't be sent.", MAX_UPLOAD >> 20).into());
+            return;
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        w.set_attachment(format!("📎 {name} ({})", human_size(size)).into());
+        w.set_notice("".into());
+        IDS.with(|s| s.borrow_mut().file = Some(path));
+        w.invoke_focus_composer();
+    });
+    let wk = weak.clone();
+    w.on_clear_attachment(move || {
+        IDS.with(|s| s.borrow_mut().file = None);
+        if let Some(w) = wk.upgrade() {
+            w.set_attachment("".into());
+        }
+    });
+    let f = on_intent.clone();
+    w.on_need_image(move |url, width, height| {
+        let url = url.to_string();
+        let new = IMAGES.with(|c| {
+            let mut c = c.borrow_mut();
+            let new = !c.map.contains_key(&url);
+            if new {
+                c.map.insert(url.clone(), None);
+            }
+            new
+        });
+        if new {
+            f(Intent::NeedImage {
+                url,
+                width: width.clamp(1, 2048) as u32,
+                height: height.clamp(1, 2048) as u32,
+            });
+        }
     });
     let wk = weak;
     w.on_cancel_banner(move || {
@@ -771,6 +1001,7 @@ mod tests {
             sub: String::new(),
             status: Status::Online,
             color: 0,
+            avatar: String::new(),
         }
     }
 

@@ -1,5 +1,5 @@
 //! Local stand-in for Discord's gateway (zlib-stream) and, on the same port, the REST message
-//! endpoints, used by the CI benchmark and screenshot.
+//! endpoints and generated PNGs for the CDN (QUIETCORD_CDN), used by the CI benchmark and screenshot.
 //! Usage: fake_gateway [addr [servers]]   (defaults: 127.0.0.1:9100, 5 servers)
 //! READY is the fixture with `guilds`/`private_channels`/`read_state` replaced by generated data
 //! (per server: 4 categories x 8 text + 2 voice channels; plus 30 DMs; some unread, some mentions).
@@ -71,7 +71,39 @@ fn generated_ready(base: &str, servers: u32) -> String {
 }
 
 /// One page of channel history, newest first. Includes a hostile message, a rich one and plain ones.
-fn messages_json(channel: &str, before: Option<u64>) -> String {
+/// A `w`×`h` RGBA gradient PNG, coloured by `seed`.
+fn png(w: u32, h: u32, seed: u8) -> Vec<u8> {
+    use std::io::Write;
+    let mut raw = Vec::with_capacity(((w * 4 + 1) * h) as usize);
+    for y in 0..h {
+        raw.push(0); // filter: none
+        for x in 0..w {
+            let t = ((x + y) * 255 / (w + h).max(1)) as u8;
+            raw.extend_from_slice(&[seed, t, 255 - t, 255]);
+        }
+    }
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), Compression::fast());
+    z.write_all(&raw).unwrap();
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |ty: &[u8], data: &[u8]| {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(ty);
+        out.extend_from_slice(data);
+        let mut c = flate2::Crc::new();
+        c.update(ty);
+        c.update(data);
+        out.extend_from_slice(&c.sum().to_be_bytes());
+    };
+    let mut ihdr = w.to_be_bytes().to_vec();
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+    chunk(b"IHDR", &ihdr);
+    chunk(b"IDAT", &z.finish().unwrap());
+    chunk(b"IEND", &[]);
+    out
+}
+
+fn messages_json(channel: &str, before: Option<u64>, host: &str) -> String {
     use serde_json::{Value, json};
     const BASE: u64 = 500_000_000_000_000_000;
     let top = before.unwrap_or(BASE + 1000);
@@ -87,12 +119,17 @@ fn messages_json(channel: &str, before: Option<u64>) -> String {
             };
             let mut m = json!({"id": id.to_string(), "channel_id": channel, "timestamp": format!("2026-12-04T15:{:02}:00.000000+00:00", n % 60),
                 "author": {"id": (400 + n % 3).to_string(), "username": author}});
+            if author == "alice" {
+                m["author"]["avatar"] = "a1ice".into();
+            }
             if n == 997 {
                 // Hostile: link masking, mentions, unclosed markup, block syntax, raw HTML, a huge run.
                 content = format!("[click](https://evil.example) @everyone <@123> ||spoiler|| ```\ncode block\n``` **unclosed ***__ <font color=\"red\">x</font> ![img](https://x/y.png)\n# heading\n> quote\n{}", "a".repeat(3000));
             }
             if n == 995 {
-                m["attachments"] = json!([{"filename": "report.pdf", "size": 12_345, "url": "https://cdn.example/report.pdf", "content_type": "application/pdf"}]);
+                m["attachments"] = json!([{"filename": "report.pdf", "size": 12_345, "url": "https://cdn.example/report.pdf", "content_type": "application/pdf"},
+                    {"filename": "photo.png", "size": 80_000, "url": format!("http://{host}/attachments/photo.png"),
+                     "proxy_url": format!("http://{host}/attachments/photo.png"), "content_type": "image/png", "width": 1280, "height": 720}]);
                 m["embeds"] = json!([{"title": "An embed title", "url": "https://example.com"}]);
                 m["reactions"] = json!([{"emoji": {"id": null, "name": "👍"}, "count": 2, "me": true}]);
                 m["type"] = 19.into();
@@ -145,8 +182,10 @@ fn member_list(guild: &str, ranges: &[serde_json::Value]) -> String {
         "online_count": ONLINE, "groups": [{"id": "online", "count": ONLINE}, {"id": "offline", "count": OFFLINE}], "ops": ops}}).to_string()
 }
 
-fn http_response(body: &str) -> Vec<u8> {
-    format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).into_bytes()
+fn http_response(ctype: &str, body: &[u8]) -> Vec<u8> {
+    let mut r = format!("HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len()).into_bytes();
+    r.extend_from_slice(body);
+    r
 }
 
 /// Minimal HTTP/1.1: one request per connection.
@@ -182,6 +221,32 @@ async fn http(mut s: TcpStream) {
     let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let param = |k: &str| {
+        query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix(k)?.strip_prefix('='))
+            .and_then(|v| v.parse::<u32>().ok())
+    };
+    if method == "GET" && matches!(segs.first(), Some(&"avatars" | &"embed" | &"attachments")) {
+        let seed = path
+            .bytes()
+            .fold(7u8, |a, b| a.wrapping_mul(31).wrapping_add(b));
+        let size = param("size").unwrap_or(128).min(1024);
+        let (w, h) = (
+            param("width").unwrap_or(size).min(2048),
+            param("height").unwrap_or(size).min(2048),
+        );
+        let _ = s
+            .write_all(&http_response("image/png", &png(w, h, seed)))
+            .await;
+        return;
+    }
+    let host = head
+        .lines()
+        .find_map(|l| l.strip_prefix("host: ").or(l.strip_prefix("Host: ")))
+        .unwrap_or("127.0.0.1:9100")
+        .trim()
+        .to_owned();
     let json = match (method, segs.as_slice()) {
         ("GET", ["api", "v9", "channels", ch, "messages"])
         | ("GET", ["channels", ch, "messages"]) => {
@@ -189,7 +254,7 @@ async fn http(mut s: TcpStream) {
                 .split('&')
                 .find_map(|kv| kv.strip_prefix("before="))
                 .and_then(|v| v.parse().ok());
-            messages_json(ch, before)
+            messages_json(ch, before, &host)
         }
         ("POST", ["api", "v9", "channels", ch, "messages"])
         | ("POST", ["channels", ch, "messages"]) => {
@@ -199,7 +264,9 @@ async fn http(mut s: TcpStream) {
         }
         _ => "{}".into(),
     };
-    let _ = s.write_all(&http_response(&json)).await;
+    let _ = s
+        .write_all(&http_response("application/json", json.as_bytes()))
+        .await;
 }
 
 #[tokio::main(flavor = "current_thread")]

@@ -9,6 +9,7 @@
 //!   quietcord logout     delete the stored token
 
 mod clock;
+mod image;
 mod markdown;
 mod open;
 mod session;

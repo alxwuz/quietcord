@@ -175,8 +175,7 @@ Video call, added on top of idle:
   idle benchmark runs unfocused and any focused-composer cost is recorded as its own row.
 * **Times** are converted to local time with `SystemTimeToTzSpecificLocalTime` (UTC off Windows).
 
-Deferred inside milestone 3 (tracked, not forgotten): image attachment/embed thumbnails (WIC decode
-on a worker thread), upload of attachments, emoji picker (the reaction button toggles 👍), custom-emoji and
+Deferred inside milestone 3 (tracked, not forgotten): emoji picker (the reaction button toggles 👍), custom-emoji and
 sticker images, message search/jump, mention autocomplete, spoiler reveal, read-only channel composer state
 (a 403 is shown as a notice), per-row keyboard actions (Up arrow edits the last own message).
 
@@ -199,8 +198,32 @@ sticker images, message search/jump, mention autocomplete, spoiler reveal, read-
   follow from one `GET /users/{id}/profile` per click. The rows are fixed-height (40 px) so the scroll position
   maps to a row index without measuring.
 
-Deferred: avatars (image decode, shared with M3's thumbnails), the DM list's own lazy presence for non-friends,
+Deferred: the DM list's own lazy presence for non-friends,
 member search, role colours from gradient roles, mutual servers/friends on the card, persistent status (settings proto).
+
+## Images and uploads (catch-up after milestone 4)
+
+* **Only what is on screen.** A row asks for its images (avatar, one thumbnail) when it is created or
+  recycled and its image is still empty; Slint's `ListView` creates rows only for the visible part, so
+  scrolling 300 messages fetches what is looked at, once. Each URL is requested once per session.
+* **Server-sized copies.** Avatars come from the CDN at `?size=64` (128 on the profile card); thumbnails from
+  the media proxy with `width`/`height` at twice the display size (≤ 320×240 logical). Only media-proxy URLs
+  are fetched: an embed's original image URL is a third-party host that would learn the user's IP.
+* **No token off-site.** Media is fetched by `Rest::media`, which never sends `Authorization`, and is capped at
+  8 MB per image.
+* **Decode with WIC** (Windows Imaging Component, part of Windows) on tokio's blocking pool, scaled to the exact
+  physical pixel size the row shows, then handed to the UI as RGBA. No codec crates in the binary; the
+  `windows` crate was already compiled for the accessibility layer, so this adds features, not a dependency.
+  At most 4 images download/decode at once.
+* **Memory.** Decoded images are cached in the UI (8 MB budget, oldest evicted). Rows on screen hold their
+  own references, so the cache bounds only what is kept for rows coming back into view. Thumbnail sizes come
+  from the message metadata, so rows do not jump when an image arrives.
+* **Uploads.** The composer's `+` opens the system file dialog (`GetOpenFileNameW`); the file shows as a chip
+  and goes out with the next message as `multipart/form-data` (`payload_json` + `files[0]`). Local limit
+  25 MB; Discord enforces the account's real limit (413 is shown as "too large for your account").
+
+Deferred: DM-list avatars, server icons, custom-emoji/sticker images, animated avatars/GIFs (first frame only),
+drag-and-drop and paste of files, more than one file per message, upload progress.
 
 ## 7. Protocol notes
 
@@ -282,3 +305,5 @@ Expect milestone 5 to be the largest milestone.
 | Message list scrolling (stick-to-bottom, keep position after prepend, hover action bar) | Verified only in the headless software renderer and CI screenshot | Try on a real machine with real data |
 | Op 37 subscription shape and `GUILD_MEMBER_LIST_UPDATE` ops, READY `presences`/`sessions`, READY_SUPPLEMENTAL `merged_presences` | From community docs; unverified | Verify with a real session; the parser skips unknown ops and defaults missing fields |
 | `GET /users/{id}/profile` response shape | Unverified; only bio/pronouns are read, anything missing is skipped | Verify on a real account |
+| Upload by direct multipart for user accounts (the official client uploads to cloud URLs from `POST /channels/{id}/attachments`) | Unverified | Send a file from a real account |
+| Media proxy accepts `width`/`height` on attachment `proxy_url`s; WebP decodes via WIC on Windows 10 | Unverified | Check thumbnails on a real account and on Windows 10 |

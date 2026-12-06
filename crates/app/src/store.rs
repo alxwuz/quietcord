@@ -104,6 +104,7 @@ pub struct Unread {
 pub struct Store {
     pub me: u64,
     me_name: String,
+    me_avatar: Option<String>,
     guilds: Vec<Guild>,
     my_roles: HashMap<u64, Vec<u64>>, // guild id -> my role ids
     dms: Vec<Channel>,
@@ -247,6 +248,7 @@ impl Store {
                 .global_name
                 .clone()
                 .unwrap_or(r.user.username.clone()),
+            me_avatar: r.user.avatar.clone(),
             ..Default::default()
         };
         for (i, g) in r.guilds.iter().enumerate() {
@@ -611,12 +613,14 @@ impl Store {
         &mut self,
         content: &str,
         reply_to: Option<u64>,
+        file: Option<(String, u64)>,
     ) -> Option<(String, Vec<Diff>)> {
         let me = MsgAuthor {
             id: self.me,
             username: self.me_name.clone(),
             global_name: None,
             bot: false,
+            avatar: self.me_avatar.clone(),
         };
         self.local_seq += 1;
         let ms = std::time::SystemTime::now()
@@ -638,7 +642,14 @@ impl Store {
             timestamp: String::new(),
             edited_timestamp: None,
             kind: if referenced.is_some() { 19 } else { 0 },
-            attachments: vec![],
+            attachments: file
+                .map(|(filename, size)| model::message::Attachment {
+                    filename,
+                    size,
+                    ..Default::default()
+                })
+                .into_iter()
+                .collect(),
             embeds: vec![],
             reactions: vec![],
             mentions: vec![],
@@ -1204,7 +1215,7 @@ mod tests {
         s.history(11, None, vec![m(902, "b"), m(901, "a")]);
         assert_eq!(texts(&s), ["a", "b", "live"]);
         // send: shown once as Sending, gateway echo (nonce) replaces it, REST reply is then a no-op.
-        let (nonce, _) = s.begin_send("hello", None).unwrap();
+        let (nonce, _) = s.begin_send("hello", None, None).unwrap();
         assert_eq!(texts(&s).last().unwrap(), "hello");
         let echo = format!(
             r#"{{"id":"910","channel_id":"11","guild_id":"100","author":{{"id":"1"}},"content":"hello","nonce":"{nonce}"}}"#
@@ -1220,7 +1231,7 @@ mod tests {
                 .all(|e| e.state == SendState::Sent)
         );
         // REST reply first, echo second: still exactly once.
-        let (n2, _) = s.begin_send("again", None).unwrap();
+        let (n2, _) = s.begin_send("again", None, None).unwrap();
         let echo2 = format!(
             r#"{{"id":"911","channel_id":"11","author":{{"id":"1"}},"content":"again","nonce":"{n2}"}}"#
         );
@@ -1228,7 +1239,7 @@ mod tests {
         s.dispatch("MESSAGE_CREATE", &echo2);
         assert_eq!(texts(&s).iter().filter(|t| *t == "again").count(), 1);
         // failure is kept, and can be discarded
-        let (n3, _) = s.begin_send("oops", None).unwrap();
+        let (n3, _) = s.begin_send("oops", None, None).unwrap();
         s.send_done(11, &n3, Err(()));
         assert_eq!(
             s.open_channel().unwrap().entries.last().unwrap().state,

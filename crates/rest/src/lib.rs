@@ -18,6 +18,12 @@ use serde_json::{Value, json};
 pub const API: &str = "https://discord.com/api/v9";
 const MAX_429_RETRIES: u32 = 3;
 
+enum Body {
+    Json(Value),
+    /// Content type with boundary, and the encoded body (cheap to clone for retries).
+    Raw(String, bytes::Bytes),
+}
+
 #[derive(Debug)]
 pub enum Error {
     Http(reqwest::Error),
@@ -103,27 +109,56 @@ impl Rest {
     }
 
     /// `nonce` is echoed in the gateway's MESSAGE_CREATE so the caller can match it with this reply.
+    /// `file` (name, bytes) is uploaded with the message as multipart form data.
     pub async fn send_message(
         &self,
         channel: u64,
         content: &str,
         reply_to: Option<u64>,
         nonce: &str,
+        file: Option<(String, Vec<u8>)>,
     ) -> Result<Message, Error> {
-        let mut body = json!({ "content": content, "nonce": nonce, "tts": false });
+        let mut payload = json!({ "content": content, "nonce": nonce, "tts": false });
         if let Some(id) = reply_to {
-            body["message_reference"] =
+            payload["message_reference"] =
                 json!({ "message_id": id.to_string(), "channel_id": channel.to_string() });
         }
+        let body = match file {
+            None => Body::Json(payload),
+            Some((name, data)) => {
+                // shortcut: the official client uploads through POST /channels/{id}/attachments (cloud
+                // upload URLs); direct multipart is the documented bot path and unverified for users.
+                payload["attachments"] = json!([{ "id": 0, "filename": name }]);
+                let (ctype, body) = multipart(nonce, &payload.to_string(), &name, &data);
+                Body::Raw(ctype, body)
+            }
+        };
         parse(
             &self
-                .send(
+                .send_body(
                     Method::POST,
                     &format!("/channels/{channel}/messages"),
                     Some(body),
                 )
                 .await?,
         )
+    }
+
+    /// GET a CDN or media-proxy URL. No `Authorization`: the token must never go to another host.
+    /// Fails past `max` bytes so a hostile URL cannot exhaust memory.
+    pub async fn media(&self, url: &str, max: usize) -> Result<Vec<u8>, Error> {
+        let mut res = self.0.http.get(url).send().await?;
+        if !res.status().is_success() {
+            return Err(Error::Status(res.status().as_u16(), String::new()));
+        }
+        let mut out = Vec::new();
+        while let Some(c) = res.chunk().await? {
+            if out.len() + c.len() > max {
+                return Err(Error::Status(413, "too large".into()));
+            }
+            out.extend_from_slice(&c);
+        }
+        Ok(out)
     }
 
     pub async fn edit_message(
@@ -198,6 +233,15 @@ impl Rest {
         path: &str,
         body: Option<Value>,
     ) -> Result<Vec<u8>, Error> {
+        self.send_body(method, path, body.map(Body::Json)).await
+    }
+
+    async fn send_body(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Body>,
+    ) -> Result<Vec<u8>, Error> {
         let inner = &*self.0;
         let route = limiter::route_key(method.as_str(), path);
         let mut tries = 0;
@@ -220,8 +264,12 @@ impl Rest {
             if let Some(t) = &inner.token {
                 rb = rb.header(header::AUTHORIZATION, t);
             }
-            if let Some(b) = &body {
-                rb = rb.json(b);
+            match &body {
+                Some(Body::Json(b)) => rb = rb.json(b),
+                Some(Body::Raw(ctype, b)) => {
+                    rb = rb.header(header::CONTENT_TYPE, ctype).body(b.clone())
+                }
+                None => {}
             }
             let res = rb.send().await?;
             let status = res.status();
@@ -281,6 +329,35 @@ fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
             ),
         )
     })
+}
+
+/// `multipart/form-data` with `payload_json` and `files[0]`. Returns (content type, body).
+fn multipart(nonce: &str, payload: &str, name: &str, data: &[u8]) -> (String, bytes::Bytes) {
+    let boundary = format!("quietcord-{nonce}-7f3a9c1e5b");
+    // A filename cannot break out of its header.
+    let name: String = name
+        .chars()
+        .map(|c| {
+            if c == '"' || c == '\\' || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let mut b = Vec::with_capacity(data.len() + payload.len() + 400);
+    b.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n{payload}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    b.extend_from_slice(data);
+    b.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (
+        format!("multipart/form-data; boundary={boundary}"),
+        b.into(),
+    )
 }
 
 fn percent_encode(s: &str) -> String {
@@ -426,12 +503,40 @@ mod tests {
         let msg = r#"{"id":"9","channel_id":"7","author":{"id":"1","username":"me"},"content":"hi","nonce":"n1"}"#;
         let (base, srv) = serve(vec![json_with("", msg)]).await;
         let rest = Rest::new(&base, tls(), Some("t".into())).unwrap();
-        let m = rest.send_message(7, "hi", Some(5), "n1").await.unwrap();
+        let m = rest
+            .send_message(7, "hi", Some(5), "n1", None)
+            .await
+            .unwrap();
         assert_eq!((m.id, m.nonce_str().as_deref()), (9, Some("n1")));
         let req = &srv.await.unwrap()[0];
         assert!(
             req.contains(r#""nonce":"n1""#) && req.contains(r#""message_id":"5""#),
             "{req}"
         );
+    }
+
+    #[test]
+    fn multipart_body_shape() {
+        let (ct, b) = multipart("n1", r#"{"content":"x"}"#, "a\"b\r\n.png", b"DATA");
+        let b = String::from_utf8(b.to_vec()).unwrap();
+        let boundary = ct.strip_prefix("multipart/form-data; boundary=").unwrap();
+        assert!(b.starts_with(&format!("--{boundary}\r\n")));
+        assert!(b.contains("name=\"payload_json\"") && b.contains(r#"{"content":"x"}"#));
+        assert!(b.contains("filename=\"a_b__.png\""), "{b}");
+        assert!(b.ends_with(&format!("DATA\r\n--{boundary}--\r\n")));
+    }
+
+    #[tokio::test]
+    async fn media_sends_no_token_and_is_capped() {
+        let png = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 10\r\n\r\n0123456789";
+        let (base, srv) = serve(vec![png, png]).await;
+        let rest = Rest::new(&base, tls(), Some("secret-token".into())).unwrap();
+        assert_eq!(
+            rest.media(&format!("{base}/a.png"), 10).await.unwrap(),
+            b"0123456789"
+        );
+        assert!(rest.media(&format!("{base}/a.png"), 9).await.is_err());
+        let reqs = srv.await.unwrap();
+        assert!(!reqs[0].contains("secret-token"), "{}", reqs[0]);
     }
 }

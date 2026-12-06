@@ -3730,6 +3730,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "ui",
+ "windows",
  "windows-sys 0.101.0",
 ]
 
@@ -3922,6 +3923,7 @@ dependencies = [
 name = "rest"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "model",
  "reqwest",
  "rustls",
@@ -5225,6 +5227,7 @@ version = "0.1.0"
 dependencies = [
  "slint",
  "slint-build",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
