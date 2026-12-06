@@ -75,3 +75,19 @@ Same two scenarios as M3. The channel-open run now also subscribes to and render
 vs M3: 28.8 -> 28.9 MB with no channel (noise); the member list adds ~0.9 MB to the channel-open case (31.0 -> 31.9).
 Release `quietcord.exe` 13.4 MB (M3: 13.1). New dependencies: none.
 The channel-open run shows 7 threads (M3: 5) with 0 context switches/s, i.e. parked OS/thread-pool workers; not investigated yet.
+
+## Catch-up: images and uploads (2026-12-06)
+
+Same two scenarios. The fake server now also serves generated PNGs as the CDN, so the channel-open run
+downloads and WIC-decodes every visible avatar plus one 1280×720 photo shown as a 320×180 thumbnail.
+
+| Date | Label | WS MB | Private MB | Peak MB | CPU % | Ctx/s | Threads |
+|---|---|---|---|---|---|---|---|
+| 2026-12-06 | M4+images idle, no channel open | 29.1 | 7.7 | 29.2 | 0.026 | 0.00 | 6 |
+| 2026-12-06 | M4+images idle, channel open: 50 messages + member list + images | 34.4 | 11.7 | 34.5 | 0.000 | 0.00 | 6 |
+
+vs M4: 28.9 -> 29.1 MB with no channel (noise; no images load there). Channel open 31.9 -> 34.4 MB (+2.5 MB, +7.8%,
+within the +10% gate): ~1.6 MB more private memory (decoded images, CDN connection) plus the shared WIC codec DLLs
+in the working set. Threads back to 6.
+Release `quietcord.exe` 13.6 MB (M4: 13.4). New dependencies: `bytes` (already compiled via reqwest); `windows`
+0.62 gains two features (already compiled for accessibility).
