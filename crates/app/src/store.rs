@@ -123,6 +123,22 @@ pub struct Store {
     pub my_status: String,
     /// Active DM / group DM calls by channel.
     calls: HashMap<u64, DmCall>,
+    /// Who is in which guild voice channel, by user id.
+    seats: HashMap<u64, Seat>,
+    /// Who is speaking in our current call (set by the session from the call's events).
+    speaking: HashSet<u64>,
+}
+
+/// One person in a guild voice channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seat {
+    pub guild: u64,
+    pub channel: u64,
+    /// From the voice state's member, when the event carried it.
+    pub name: Option<String>,
+    pub avatar: Option<model::message::Author>,
+    pub muted: bool,
+    pub deafened: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -286,6 +302,11 @@ impl Store {
             .unwrap_or_else(|| "online".into());
         self.add_presences(r.presences);
         self.add_presences(r.merged_presences.friends);
+        for g in &r.guilds {
+            for v in &g.voice_states {
+                self.seat(g.id, v);
+            }
+        }
         self.guilds = r.guilds;
         self.dms = r.private_channels;
         self.sort_dms();
@@ -417,10 +438,66 @@ impl Store {
                     }
                     if self.calls != before { vec![Diff::Channels(None)] } else { vec![] }
                 }
+                // Guild voice channels: who sits where (shown under each voice channel).
+                Ok(v) => {
+                    let g = v.guild_id.unwrap_or(0);
+                    let before = self.seats.get(&v.user_id).cloned();
+                    self.seat(g, &v);
+                    let after = self.seats.get(&v.user_id);
+                    if before.as_ref() == after {
+                        return vec![];
+                    }
+                    [before.map(|s| s.guild), after.map(|s| s.guild)]
+                        .into_iter()
+                        .flatten()
+                        .collect::<HashSet<_>>()
+                        .into_iter()
+                        .map(|g| Diff::Channels(Some(g)))
+                        .collect()
+                }
                 _ => vec![],
             },
             _ => vec![],
         }
+    }
+
+    /// Record (or clear, when `channel_id` is none) one person's seat in a guild voice channel.
+    fn seat(&mut self, guild: u64, v: &model::voice::VoiceState) {
+        let Some(channel) = v.channel_id else {
+            self.seats.remove(&v.user_id);
+            return;
+        };
+        let old = self.seats.remove(&v.user_id);
+        let user = v.member.as_ref().and_then(|m| m.user.clone());
+        self.seats.insert(v.user_id, Seat {
+            guild,
+            channel,
+            // A later event without the member keeps the name and avatar we already had.
+            name: v.name().or_else(|| old.as_ref().and_then(|o| o.name.clone())),
+            avatar: user.or_else(|| old.and_then(|o| o.avatar)),
+            muted: v.self_mute,
+            deafened: v.self_deaf,
+        });
+    }
+
+    /// People in a guild voice channel, sorted by name.
+    pub fn seats_in(&self, channel: u64) -> Vec<(u64, &Seat)> {
+        let mut v: Vec<(u64, &Seat)> = self.seats.iter().filter(|(_, s)| s.channel == channel).map(|(u, s)| (*u, s)).collect();
+        v.sort_by_cached_key(|(u, s)| s.name.clone().unwrap_or_else(|| self.user_name(*u)).to_lowercase());
+        v
+    }
+
+    /// Who is speaking in our call; the session updates it from call events.
+    pub fn set_speaking(&mut self, user: u64, on: bool) -> bool {
+        if on { self.speaking.insert(user) } else { self.speaking.remove(&user) }
+    }
+
+    pub fn clear_speaking(&mut self) {
+        self.speaking.clear();
+    }
+
+    pub fn is_speaking(&self, user: u64) -> bool {
+        self.speaking.contains(&user)
     }
 
     /// Best-effort display name for a user id (voice speakers): DM recipients, the loaded member
@@ -1206,6 +1283,42 @@ mod tests {
         );
     }
 
+    /// Voice channels list who sits in them: from READY's per-guild voice states, then guild
+    /// VOICE_STATE_UPDATEs (with member names and mute/deaf flags); speaking comes from our call.
+    #[test]
+    fn voice_channel_members() {
+        let mut r = ready();
+        r.guilds[0].voice_states =
+            serde_json::from_str(r#"[{"user_id":"2","channel_id":"12","session_id":"s"}]"#).unwrap();
+        let mut s = Store::default();
+        s.apply_ready(r);
+        let under_voice = |s: &Store| {
+            let (_, rows) = crate::view::channel_rows(s, Some(G));
+            let at = rows.iter().position(|r| r.id == Some(12)).unwrap();
+            rows[at + 1..]
+                .iter()
+                .take_while(|r| r.kind == ui::ChannelKind::VoiceMember)
+                .map(|r| (r.title.clone(), r.seat.clone().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(under_voice(&s).len(), 1, "READY voice state");
+        // Someone joins, muted, with a nickname; the update changes this guild's channel list.
+        let d = s.dispatch("VOICE_STATE_UPDATE", r#"{"user_id":"7","guild_id":"100","channel_id":"12","session_id":"t",
+            "self_mute":true,"self_deaf":false,"member":{"nick":"Zed","user":{"id":"7","username":"z"}}}"#);
+        assert_eq!(d, vec![Diff::Channels(Some(G))]);
+        let rows = under_voice(&s);
+        assert_eq!(rows.len(), 2);
+        let zed = rows.iter().find(|(n, _)| n == "Zed").unwrap();
+        assert!(zed.1.muted && !zed.1.deafened && !zed.1.avatar.is_empty());
+        // Speaking in our call lights the ring.
+        s.set_speaking(7, true);
+        assert!(under_voice(&s).iter().any(|(n, seat)| n == "Zed" && seat.speaking));
+        // A repeat with nothing new changes nothing; leaving removes the row.
+        assert!(s.dispatch("VOICE_STATE_UPDATE", r#"{"user_id":"7","guild_id":"100","channel_id":"12","session_id":"t","self_mute":true}"#).is_empty());
+        s.dispatch("VOICE_STATE_UPDATE", r#"{"user_id":"7","guild_id":"100","channel_id":null,"session_id":"t"}"#);
+        assert_eq!(under_voice(&s).len(), 1);
+    }
+
     /// DM calls as captured live: CALL_CREATE (ringing + voice states), participants via
     /// VOICE_STATE_UPDATE without guild, ringing changes via CALL_UPDATE, then CALL_DELETE.
     #[test]
@@ -1223,7 +1336,11 @@ mod tests {
         s.dispatch("CALL_UPDATE", r#"{"channel_id":"20","guild_id":null,"ringing":[]}"#);
         assert_eq!(mark(&s), ui::CallMark::Active);
         // A guild voice state does not touch DM calls; bob leaving the call does.
-        assert!(s.dispatch("VOICE_STATE_UPDATE", r#"{"user_id":"2","guild_id":"100","channel_id":"12","session_id":"y"}"#).is_empty());
+        assert_eq!(
+            s.dispatch("VOICE_STATE_UPDATE", r#"{"user_id":"2","guild_id":"100","channel_id":"12","session_id":"y"}"#),
+            vec![Diff::Channels(Some(G))],
+            "only that guild's channel list (its voice channel gained a member), not the DM list"
+        );
         s.dispatch("VOICE_STATE_UPDATE", r#"{"user_id":"2","guild_id":null,"channel_id":null,"session_id":"x"}"#);
         assert_eq!(mark(&s), ui::CallMark::None, "nobody in it any more");
         s.dispatch("VOICE_STATE_UPDATE", r#"{"user_id":"2","channel_id":"20","session_id":"x"}"#);

@@ -22,6 +22,32 @@ pub struct VoiceState {
     pub channel_id: Option<u64>,
     #[serde(default)]
     pub session_id: String,
+    #[serde(default)]
+    pub self_mute: bool,
+    #[serde(default)]
+    pub self_deaf: bool,
+    /// Guild voice states carry the member (name, avatar); READY's per-guild list may not.
+    #[serde(default)]
+    pub member: Option<VoiceMember>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct VoiceMember {
+    #[serde(default)]
+    pub nick: Option<String>,
+    #[serde(default)]
+    pub user: Option<crate::message::Author>,
+}
+
+impl VoiceState {
+    /// Server nickname, else display name, if the event carried the member.
+    pub fn name(&self) -> Option<String> {
+        let m = self.member.as_ref()?;
+        m.nick
+            .clone()
+            .filter(|n| !n.is_empty())
+            .or_else(|| m.user.as_ref().map(|u| u.display_name().to_owned()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

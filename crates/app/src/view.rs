@@ -112,6 +112,7 @@ pub fn channel_rows(s: &Store, guild: Option<u64>) -> (String, Vec<ChannelRow>) 
                         Some(call) if !call.in_call.is_empty() => ui::CallMark::Active,
                         _ => ui::CallMark::None,
                     },
+                    seat: None,
                 }
             })
             .collect();
@@ -134,6 +135,7 @@ pub fn channel_rows(s: &Store, guild: Option<u64>) -> (String, Vec<ChannelRow>) 
                 mentions: 0,
                 status: None,
                 call: ui::CallMark::None,
+                seat: None,
             });
         }
         for c in chans {
@@ -151,7 +153,28 @@ pub fn channel_rows(s: &Store, guild: Option<u64>) -> (String, Vec<ChannelRow>) 
                 mentions: u.mentions,
                 status: None,
                 call: ui::CallMark::None,
+                seat: None,
             });
+            // Who is in this voice channel, one row each (Discord shows them under the channel).
+            if kind == ui::ChannelKind::Voice {
+                for (user, seat) in s.seats_in(c.id) {
+                    rows.push(ChannelRow {
+                        id: None,
+                        title: seat.name.clone().unwrap_or_else(|| s.user_name(user)),
+                        kind: ui::ChannelKind::VoiceMember,
+                        unread: false,
+                        mentions: 0,
+                        status: None,
+                        call: ui::CallMark::None,
+                        seat: Some(ui::SeatRow {
+                            avatar: seat.avatar.as_ref().map(|a| avatar_url(a, 48)).unwrap_or_default(),
+                            muted: seat.muted,
+                            deafened: seat.deafened,
+                            speaking: s.is_speaking(user),
+                        }),
+                    });
+                }
+            }
         }
     }
     (title, rows)

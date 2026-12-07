@@ -20,7 +20,8 @@ export struct GuildItem { name: string, initial: string, unread: bool, mentions:
 // kind: 0 category header, 1 text-like, 2 voice, 3 direct message
 // status: -1 none, 0 offline, 1 online, 2 idle, 3 do not disturb
 // call (DMs): 0 none, 1 a call is going on, 2 it is ringing you
-export struct ChannelItem { title: string, kind: int, unread: bool, mentions: int, selected: bool, status: int, call: int }
+// kind 4: a person in the voice channel above (avatar, mute/deaf icons, green ring while speaking)
+export struct ChannelItem { title: string, kind: int, unread: bool, mentions: int, selected: bool, status: int, call: int, avatar: image, avatar-url: string, muted: bool, deafened: bool, speaking: bool }
 // known: false = a row Discord has not sent (outside the subscribed ranges)
 export struct MemberItem { header: bool, known: bool, name: string, sub: string, status: int, has-color: bool, color: color, avatar: image, avatar-url: string }
 export struct ProfileItem { name: string, username: string, status: int, activity: string, roles: string, about: string, avatar: image, avatar-url: string }
@@ -145,13 +146,16 @@ component GuildButton inherits Rectangle {
 component ChannelButton inherits Rectangle {
     in property <ChannelItem> item;
     callback clicked;
-    height: item.kind == 0 ? 40px : 34px;
+    callback need-image(string, int, int);
+    init => { if item.kind == 4 && item.avatar-url != "" && item.avatar.width == 0 { root.need-image(item.avatar-url, round(24px / 1phx), round(24px / 1phx)); } }
+    changed item => { if item.kind == 4 && item.avatar-url != "" && item.avatar.width == 0 { root.need-image(item.avatar-url, round(24px / 1phx), round(24px / 1phx)); } }
+    height: item.kind == 0 ? 40px : item.kind == 4 ? 30px : 34px;
     background: item.selected ? #404249 : ta.has-hover && item.kind != 0 ? #35373c : transparent;
     border-radius: 4px;
     accessible-role: button; // must be constant; headers are announced by label
-    accessible-label: (item.kind == 0 ? "Category " : "") + item.title + (item.status >= 0 ? ", " + Names.status(item.status) : "") + (item.call == 2 ? ", calling you" : item.call == 1 ? ", call in progress" : "") + (item.mentions > 0 ? ", " + item.mentions + " mentions" : item.unread ? ", unread" : "");
+    accessible-label: (item.kind == 0 ? "Category " : "") + item.title + (item.status >= 0 ? ", " + Names.status(item.status) : "") + (item.call == 2 ? ", calling you" : item.call == 1 ? ", call in progress" : "") + (item.kind == 4 ? (item.speaking ? ", speaking" : "") + (item.deafened ? ", deafened" : item.muted ? ", muted" : "") : "") + (item.mentions > 0 ? ", " + item.mentions + " mentions" : item.unread ? ", unread" : "");
     HorizontalLayout {
-        padding-left: item.kind == 0 ? 6px : 8px;
+        padding-left: item.kind == 0 ? 6px : item.kind == 4 ? 32px : 8px;
         padding-right: 8px;
         spacing: 6px;
         if item.status >= 0: VerticalLayout { alignment: center; StatusDot { status: item.status; } }
@@ -163,6 +167,15 @@ component ChannelButton inherits Rectangle {
                 fill: item.selected || item.unread ? Theme.text : #80848e;
             }
         }
+        // a person in the voice channel: avatar, green ring while speaking
+        if item.kind == 4: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 24px; height: 24px; border-radius: 12px;
+                border-width: item.speaking ? 2px : 0px; border-color: #23a55a;
+                Avatar { width: item.speaking ? 18px : 24px; source: item.avatar; }
+            }
+        }
         Text {
             text: item.title; // category headers arrive upper-cased from the app
             color: item.selected ? Theme.bright : item.unread || item.mentions > 0 ? Theme.bright : item.kind == 0 ? Theme.muted : #949ba4;
@@ -171,6 +184,14 @@ component ChannelButton inherits Rectangle {
             letter-spacing: item.kind == 0 ? 0.3px : 0px;
             vertical-alignment: item.kind == 0 ? bottom : center;
             overflow: elide;
+        }
+        if item.kind == 4 && (item.muted || item.deafened): VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                spacing: 2px;
+                if item.muted: Icon { commands: Icons.mic-off; width: 14px; height: 14px; fill: #80848e; }
+                if item.deafened: Icon { commands: Icons.headset-off; width: 14px; height: 14px; fill: #80848e; }
+            }
         }
         if item.call > 0: VerticalLayout {
             alignment: center;
@@ -553,7 +574,11 @@ export component MainWindow inherits Window {
                     Rectangle { y: parent.height - 1px; height: 1px; background: Theme.rail; }
                 }
                 ListView {
-                    for c[i] in root.channels: ChannelButton { item: c; clicked => { root.channel-clicked(i); } }
+                    for c[i] in root.channels: ChannelButton {
+                        item: c;
+                        clicked => { root.channel-clicked(i); }
+                        need-image(u, w, h) => { root.need-image(u, w, h); }
+                    }
                 }
                 // voice panel: status, end-to-end lock, channel, hang up
                 if root.in-voice: Rectangle {

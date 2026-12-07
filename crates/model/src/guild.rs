@@ -215,6 +215,9 @@ pub struct Guild {
     pub channels: Vec<Channel>,
     #[serde(default)]
     pub roles: Vec<Role>,
+    /// Who is in this guild's voice channels at READY (then VOICE_STATE_UPDATE).
+    #[serde(default)]
+    pub voice_states: Vec<crate::voice::VoiceState>,
 }
 
 impl Guild {
@@ -481,6 +484,7 @@ mod tests {
                 role(MOD, Permissions::MANAGE_MESSAGES),
                 role(MUTED, 0),
             ],
+            voice_states: vec![],
         }
     }
 

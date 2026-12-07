@@ -218,7 +218,9 @@ impl Session {
         };
         let _ = self.gw.send(voice_state_payload(guild, None, false, false));
         self.voice = Voice::Idle; // drops the command sender: the call task ends
+        self.store.clear_speaking();
         self.emit(ui::Update::Voice(None));
+        self.refresh();
     }
 
     /// The open DM's call button: start, join, or nothing (not a DM, or already in its call).
@@ -417,7 +419,13 @@ impl Session {
                 if !changed {
                     return;
                 }
-                "Voice Connected"
+                // The channel list's speaking rings (refresh sends only what changed).
+                self.store.set_speaking(user_id, on);
+                self.refresh();
+                let Voice::InCall { encrypted, .. } = &self.voice else { return };
+                let enc = *encrypted;
+                self.voice_panel("Voice Connected", enc);
+                return;
             }
             CallEvent::Left(user_id) => {
                 if !speaking.remove(&user_id) {

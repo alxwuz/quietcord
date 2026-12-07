@@ -24,12 +24,24 @@ pub struct GuildRow {
     pub icon: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelKind {
     Header,
     Text,
     Voice,
     Dm,
+    /// Someone sitting in the voice channel above (not clickable).
+    VoiceMember,
+}
+
+/// A person in a voice channel, shown under it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeatRow {
+    pub avatar: String,
+    pub muted: bool,
+    pub deafened: bool,
+    /// Speaking in the call we are in.
+    pub speaking: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +64,8 @@ pub struct ChannelRow {
     pub status: Option<Status>,
     /// DMs only: a call is going on there, or ringing you.
     pub call: CallMark,
+    /// `VoiceMember` rows only.
+    pub seat: Option<SeatRow>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -379,6 +393,13 @@ fn image_arrived(w: &MainWindow, url: String, pixels: Option<(u32, u32, Vec<u8>)
         if let Some(mut g) = guilds.row_data(i).filter(|g| g.icon_url == url) {
             g.icon = img.clone();
             guilds.set_row_data(i, g);
+        }
+    }
+    let channels = w.get_channels();
+    for i in 0..channels.row_count() {
+        if let Some(mut c) = channels.row_data(i).filter(|c| c.avatar_url == url) {
+            c.avatar = img.clone();
+            channels.set_row_data(i, c);
         }
     }
     if w.get_me_avatar_url() == url.as_str() {
@@ -825,6 +846,7 @@ fn apply(w: &MainWindow, u: Update) {
                         ChannelKind::Text => 1,
                         ChannelKind::Voice => 2,
                         ChannelKind::Dm => 3,
+                        ChannelKind::VoiceMember => 4,
                     },
                     unread: c.unread,
                     mentions: c.mentions as i32,
@@ -835,6 +857,11 @@ fn apply(w: &MainWindow, u: Update) {
                         CallMark::Active => 1,
                         CallMark::RingingYou => 2,
                     },
+                    avatar: c.seat.as_ref().map(|s| cached(&s.avatar)).unwrap_or_default(),
+                    avatar_url: c.seat.as_ref().map_or("", |s| s.avatar.as_str()).into(),
+                    muted: c.seat.as_ref().is_some_and(|s| s.muted),
+                    deafened: c.seat.as_ref().is_some_and(|s| s.deafened),
+                    speaking: c.seat.as_ref().is_some_and(|s| s.speaking),
                 })
                 .collect();
             IDS.with(|i| {
