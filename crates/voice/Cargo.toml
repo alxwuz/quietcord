@@ -5,6 +5,9 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+# DAVE (end-to-end encryption, required for calls): pure-Rust openmls. +1.64 MiB measured, owner-approved
+# 2026-12-07 (ARCHITECTURE.md, "Voice and DAVE").
+davey = "0.2.0"
 fastrand = "2.5.0"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
 model = { version = "0.1.0", path = "../model" }

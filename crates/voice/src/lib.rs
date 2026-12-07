@@ -6,8 +6,10 @@
 //! * [`ipdisc`]: UDP IP discovery.
 //! * [`proto`]: voice gateway v8 messages, JSON and binary (DAVE).
 //! * [`conn`]: the voice gateway connection task (heartbeat, resume, close codes).
+//! * [`dave`]: DAVE end-to-end encryption state for a call (on `davey`).
 
 pub mod conn;
+pub mod dave;
 pub mod ipdisc;
 pub mod proto;
 pub mod rtp;
