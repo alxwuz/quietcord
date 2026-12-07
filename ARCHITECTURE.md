@@ -300,6 +300,15 @@ needs a DAVE-capable client; the voice gateway closes with **4017 "E2EE/DAVE pro
 (Press reports say Stage channels are exempt; the developer docs do not mention Stage.) Voice therefore
 cannot ship without DAVE: there is no useful "transport-only first" step.
 
+**Verified live (2026-12-07, DM call with two other people on official clients).** Voice gateway v8
+identify/Ready, UDP IP discovery behind a home router, `aead_aes256_gcm_rtpsize`, DAVE v1 with `davey`: our
+key package (op 26) accepted; we committed the initial group from the external sender's proposals
+(op 27 → our op 28 → op 29 transition 0); a third member's add went through a staged transition
+(op 29 tid 1 → our op 23 → op 22); both participants' audio decrypted (transport + DAVE). Privacy code
+generated. `POST /channels/{id}/call/ring` returns 204. Also seen: ops 15 (media sink wants), 18 and 20
+(not documented; ignored), empty RTP payloads between frames (skipped). A voice-channel join with nobody
+else connected gets the external sender but no proposals (no group until someone joins), as expected.
+
 **Voice gateway (v8).** `wss://<endpoint>?v=8` (endpoint from `VOICE_SERVER_UPDATE`, no scheme; omitting
 `v` or < 4 is rejected). Flow: main gateway op 4 → wait for **both** `VOICE_STATE_UPDATE` (session_id) and
 `VOICE_SERVER_UPDATE` (token, endpoint; never cache) → op 0 Identify `{server_id, user_id, session_id, token,

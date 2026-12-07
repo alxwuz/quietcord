@@ -154,7 +154,8 @@ pub async fn run(
                 let Some(t) = &md.transport else { continue };
                 let Ok(p) = t.open(&mut buf[..n]) else { continue };
                 let Some(&uid) = users.get(&p.ssrc) else { continue };
-                if p.payload == SILENCE {
+                // Found live: empty packets (no frame) arrive between frames; silence frames carry no audio.
+                if p.payload.is_empty() || p.payload == SILENCE {
                     continue;
                 }
                 let plain = dave.decrypt(uid, p.payload);
