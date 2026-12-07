@@ -355,9 +355,18 @@ the OS knows the render path (not reliably for USB/Bluetooth headsets, which rar
 suppression and AGC: the same communications processing where the driver offers it; WebRTC APM only if
 measured need.
 
-**Not yet measured: binary size.** The dependency rule needs each crate's compiled cost. Plan: a throwaway
-crate with quietcord's release profile, built as baseline / + `rusty-opus` / + `davey`, exercising the real
-APIs. Expect `davey` (openmls + P-256 + scrypt + AES/GHASH) to exceed ~1 MB, so it needs the owner's OK.
+**Binary size (measured 2026-12-07).** A throwaway crate with quietcord's release profile (fat LTO, one
+codegen unit, `panic=abort`, strip, static CRT), calling each library's real API so nothing is dropped:
+
+| Build | `.exe` bytes | Added |
+|---|---|---|
+| baseline | 216,576 | |
+| + `rusty-opus` 1.2 (encode, decode, PLC) | 1,085,440 | +849 KiB |
+| + `davey` 0.2 (session, key package, proposals/welcome/commit, encrypt/decrypt, privacy code) | 1,931,776 | +1.64 MiB |
+
+Inside quietcord the cost will be somewhat lower (SHA-2, `rand` and RSA-era primitives are already compiled).
+`rusty-opus` is under the ~1 MB judgment line; `davey` is over it and needs the owner's OK. Memory per call
+is not measured yet (expected small: one MLS group, one ratchet per sender).
 
 Order of work once the dependencies are approved: voice gateway + UDP + transport crypto against a fake
 voice server; DAVE session wiring (fake server replays recorded op 25-30 sequences); WASAPI event-driven
