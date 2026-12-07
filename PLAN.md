@@ -165,6 +165,10 @@ builds the video pipeline M6 planned (hardware H.264 encode/decode, display tile
 is done) with screen capture as its source, then camera (M6's remaining part: mostly a different capture source),
 then M8, M9.
 
+**Update (owner, 2026-12-07):** the UI overhaul paused after three passes (message grouping and day separators;
+drawn icons, channel rows, header, composer, user panel; voice channels listing their members). Core features
+first: **M7 screen sharing now**, then M8, M9; the overhaul's remaining items resume after that.
+
 ## 9b. UI overhaul (owner request, 2026-12-07: "make the UI much better")
 
 A visual-quality pass over everything built so far, measured like any milestone (idle must not regress:

@@ -452,6 +452,45 @@ Proposal: build 1, measure CPU and memory in a call against the 150 MB budget, a
 H.264 only (advertise H264 encode+decode, opus). Receive H.264 only at first: other codecs simply are not
 negotiated while we are in the call, since the server picks among all clients' codecs *(verify live)*.
 
+### Screen sharing / Go Live (M7 research, 2026-12-07)
+
+Sources: community user-API docs (opcodes, voice connections, voice state) and the open-source Go Live client
+`dank074/Discord-video-stream` (Streamer.ts, StreamConnection.ts, BaseMediaConnection.ts, utils.ts), whose
+code gives the payloads the docs page cuts off. *(community)* throughout; verify live.
+
+**Main gateway.**
+* Op 18 Stream Create `{type: "guild" | "call", guild_id (null for calls), channel_id, preferred_region: null}`,
+  then op 22 Set Paused `{stream_key, paused: false}`; op 19 Stream Delete `{stream_key}` stops it; op 20 Stream
+  Watch `{stream_key}` (must be in that voice channel); op 21 Stream Ping asks for another stream server.
+* Stream key: `guild:{guild_id}:{channel_id}:{user_id}` or `call:{channel_id}:{user_id}`.
+* `STREAM_CREATE {stream_key, rtc_server_id, …}` and `STREAM_SERVER_UPDATE {stream_key, endpoint, token}` arrive as
+  a pair after op 18 or op 20; `STREAM_DELETE {stream_key, reason, …}` ends it (e.g. `stream_full`).
+* A streamer shows `self_stream: true` in their voice state.
+
+**Stream connection.** A second voice-gateway connection, protocol-identical to voice: Identify with
+`server_id = rtc_server_id`, `session_id` = our *voice* session id, `token` from STREAM_SERVER_UPDATE,
+`video: true`, `streams: [{type: "screen", rid: "100", quality: 100}]`, `max_dave_protocol_version`. Ready gives the
+video ssrcs; op 12 announces them (`max_resolution` fixed width/height, `max_framerate`); Speaking uses flag 2
+(soundshare) on the stream connection. **DAVE group id = `rtc_server_id - 1`** (not the channel id). The viewer
+side is the normal receive path: op 12 from the server with the streamer's ssrcs, op 15 to pick quality.
+
+**Header extensions (open).** The reference client runs in WebRTC mode and negotiates ids by SDP (playout delay id 5,
+min 0 / max 10); official clients in our UDP mode sent ids 3 (3 bytes), 2 (3 bytes), 5 (2 bytes), none of which decodes
+as a sensible playout delay. First try: copy the official client's layout; verify by watching our own stream
+from another client.
+
+**Plan (no new crates; more `windows` features).**
+1. Gateway + session: ops 18/19/20/22, STREAM_* events, `self_stream` in seats; generalise the call task's Join to
+   take the DAVE group id and the stream flavour (Identify streams type, speaking flag).
+2. Watching: stream connection → H.264 depacketize (done) → DAVE video decrypt → Media Foundation H.264 decoder
+   (software path first, DXVA later) → NV12 → BGRA scaled to the tile on the CPU → Slint image (display option 1).
+3. Going live: Windows.Graphics.Capture (monitor or window; WinRT) → frames read back to the CPU (staging texture)
+   and converted to NV12 at ≤ 1280×720 → hardware H.264 encoder MFT (software fallback), low latency, CBR,
+   keyframe every 2 s and on request → DAVE video encrypt → FU-A packets with header extensions, marker on a
+   frame's last packet, 90 kHz timestamps.
+4. UI: "LIVE" badge on streamers in voice channels, Watch button, a stream tile; Go Live button with a source picker.
+Size/CPU are measured after step 2 and 3 against the 150 MB call budget.
+
 ## 8. Known unverified items
 
 Checked against a real account from a home connection on 2026-12-07 (Windows 11, 10 servers, 40 DMs).
