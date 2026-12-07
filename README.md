@@ -1,6 +1,6 @@
 # quietcord
 
-A lightweight native Windows Discord client in Rust. See [ARCHITECTURE.md](ARCHITECTURE.md).
+A lightweight native Windows Discord client in Rust. See [PLAN.md](PLAN.md) for status and what's next, [ARCHITECTURE.md](ARCHITECTURE.md) for decisions.
 
 **Status: milestone 1.** A console client that logs in, connects to the
 gateway and stays connected (resume, reconnect, backoff). No UI yet.
