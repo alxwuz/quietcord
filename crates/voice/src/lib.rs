@@ -11,6 +11,7 @@
 
 pub use tokio_tungstenite::Connector;
 
+pub mod audio;
 pub mod call;
 pub mod conn;
 pub mod dave;

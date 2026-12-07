@@ -5268,6 +5268,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "rusty-opus"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3255d1fe9772031f725ddb6207044332972ce62ec16f838fc41eeace8983fba8"
+
+[[package]]
 name = "salsa20"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6576,10 +6582,12 @@ dependencies = [
  "futures-util",
  "model",
  "ring",
+ "rusty-opus",
  "serde",
  "serde_json",
  "tokio",
  "tokio-tungstenite",
+ "windows",
 ]
 
 [[package]]

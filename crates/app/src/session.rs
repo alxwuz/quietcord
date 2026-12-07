@@ -67,6 +67,12 @@ enum Voice {
         call: u64,
         /// Dropping this ends the call task.
         _cmds: mpsc::Sender<call::Cmd>,
+        /// Microphone and speakers; dropping it stops and joins the audio threads.
+        /// `None` if the devices could not be opened (the call still connects).
+        audio: Option<voice::audio::Engine>,
+        /// Who is talking right now.
+        speaking: std::collections::BTreeSet<u64>,
+        encrypted: bool,
     },
 }
 
@@ -109,6 +115,9 @@ pub struct Session {
     voice: Voice,
     /// Numbers calls, so a late event from an ended call is not mistaken for the current one.
     calls: u64,
+    /// Self mute / deafen, kept across calls and told to Discord in op 4.
+    muted: bool,
+    deafened: bool,
     /// TLS for voice servers (the same rustls config as everything else); `None` in tests.
     voice_connector: Option<voice::Connector>,
 }
@@ -165,6 +174,8 @@ impl Session {
             can_send: true,
             voice: Voice::Idle,
             calls: 0,
+            muted: false,
+            deafened: false,
             voice_connector: None,
         };
         (s, rx)
@@ -189,7 +200,7 @@ impl Session {
     fn join_voice(&mut self, channel: u64) {
         self.leave_voice();
         let guild = self.store.guild_of(channel).flatten();
-        let _ = self.gw.send(voice_state_payload(guild, Some(channel), false, false));
+        let _ = self.gw.send(voice_state_payload(guild, Some(channel), self.muted, self.deafened));
         self.voice = Voice::Joining { guild, channel, session_id: None, server: None };
         self.voice_panel("Connecting…", false);
     }
@@ -240,11 +251,46 @@ impl Session {
         };
         let guild = self.store.guild_of(channel).flatten();
         let title = self.store.channel(guild, channel).map(|c| c.title()).unwrap_or_default();
+        let speaking = match &self.voice {
+            Voice::InCall { speaking, .. } => {
+                speaking.iter().map(|u| self.store.user_name(*u)).collect::<Vec<_>>().join(", ")
+            }
+            _ => String::new(),
+        };
         self.emit(ui::Update::Voice(Some(ui::VoiceRow {
             title,
             status: status.into(),
             encrypted,
+            speaking,
+            muted: self.muted,
+            deafened: self.deafened,
         })));
+    }
+
+    /// Mute / deafen: the audio threads stop sending / playing, and Discord shows the icons (op 4).
+    /// Deafening also mutes, as in the official client.
+    fn set_mute_deaf(&mut self, muted: bool, deafened: bool) {
+        self.muted = muted || deafened;
+        self.deafened = deafened;
+        let target = match &self.voice {
+            Voice::InCall { guild, channel, audio, .. } => {
+                if let Some(a) = audio {
+                    a.set_muted(self.muted);
+                    a.set_deafened(self.deafened);
+                }
+                Some((*guild, *channel))
+            }
+            Voice::Joining { guild, channel, .. } => Some((*guild, *channel)),
+            Voice::Idle => None,
+        };
+        if let Some((g, c)) = target {
+            let _ = self.gw.send(voice_state_payload(g, Some(c), self.muted, self.deafened));
+            let (status, enc) = match &self.voice {
+                Voice::InCall { encrypted, .. } => ("Voice Connected", *encrypted),
+                _ => ("Connecting…", false),
+            };
+            self.voice_panel(status, enc);
+        }
     }
 
     /// Our own VOICE_STATE_UPDATE and the VOICE_SERVER_UPDATE: collect both, then start the call.
@@ -301,13 +347,29 @@ impl Session {
         let (etx, mut erx) = mpsc::channel(256);
         let (ctx, crx) = mpsc::channel(64);
         let done = self.done.clone();
+        // Audio threads exist only for the call (ARCHITECTURE.md section 5); the call works without them.
+        let audio = match voice::audio::Engine::start(ctx.clone()) {
+            Ok(a) => {
+                a.set_muted(self.muted);
+                a.set_deafened(self.deafened);
+                Some(a)
+            }
+            Err(e) => {
+                self.emit(ui::Update::Notice(format!("Could not open audio devices: {e}")));
+                None
+            }
+        };
+        let player = audio.as_ref().map(voice::audio::Engine::player);
         let task = tokio::spawn(call::run(cfg, etx, crx));
         let done2 = done.clone();
-        // Forward call events to the state task; audio frames will go straight to playback instead.
+        // Received audio goes straight to the render thread; everything else to the state task.
         tokio::spawn(async move {
             while let Some(event) = erx.recv().await {
-                if matches!(event, CallEvent::Audio { .. }) {
-                    continue; // shortcut: no playback yet (audio devices come next in M5)
+                if let CallEvent::Audio { user_id, sequence, opus } = event {
+                    if let Some(p) = &player {
+                        let _ = p.try_send(voice::audio::Frame { user: user_id, sequence, opus });
+                    }
+                    continue;
                 }
                 if done2.send(Done::Voice { call: n, event }).is_err() {
                     return;
@@ -318,7 +380,15 @@ impl Session {
             let end = task.await.unwrap_or(voice::conn::End::Left);
             let _ = done.send(Done::VoiceEnded { call: n, end });
         });
-        self.voice = Voice::InCall { guild, channel, call: n, _cmds: ctx };
+        self.voice = Voice::InCall {
+            guild,
+            channel,
+            call: n,
+            _cmds: ctx,
+            audio,
+            speaking: Default::default(),
+            encrypted: false,
+        };
         self.voice_panel("Connecting…", false);
     }
 
@@ -326,13 +396,32 @@ impl Session {
         if !matches!(self.voice, Voice::InCall { call, .. } if call == n) {
             return;
         }
+        let Voice::InCall { speaking, encrypted, .. } = &mut self.voice else { return };
         // The lock shows only once DAVE really encrypts (Encrypted), not when it is merely negotiated.
-        match event {
-            CallEvent::Connected { .. } => self.voice_panel("Voice Connected", false),
-            CallEvent::Encrypted(on) => self.voice_panel("Voice Connected", on),
-            CallEvent::Reconnecting => self.voice_panel("Reconnecting…", false),
-            _ => {}
-        }
+        let status = match event {
+            CallEvent::Connected { .. } => "Voice Connected",
+            CallEvent::Encrypted(on) => {
+                *encrypted = on;
+                "Voice Connected"
+            }
+            CallEvent::Reconnecting => "Reconnecting…",
+            CallEvent::Speaking { user_id, speaking: on } => {
+                let changed = if on { speaking.insert(user_id) } else { speaking.remove(&user_id) };
+                if !changed {
+                    return;
+                }
+                "Voice Connected"
+            }
+            CallEvent::Left(user_id) => {
+                if !speaking.remove(&user_id) {
+                    return;
+                }
+                "Voice Connected"
+            }
+            _ => return,
+        };
+        let enc = *encrypted;
+        self.voice_panel(status, enc);
     }
 
     fn on_call_ended(&mut self, n: u64, end: voice::conn::End) {
@@ -656,6 +745,14 @@ impl Session {
                 self.call_button();
             }
             ui::Intent::Call => self.call_open_dm(),
+            // Unmuting while deafened undeafens too (official client behaviour).
+            ui::Intent::ToggleMute if self.deafened => self.set_mute_deaf(false, false),
+            ui::Intent::ToggleMute => self.set_mute_deaf(!self.muted, false),
+            ui::Intent::ToggleDeafen => {
+                let deaf = !self.deafened;
+                // Undeafening restores the mic too, as the official client does.
+                self.set_mute_deaf(deaf, deaf);
+            }
             ui::Intent::CloseProfile => {
                 // Found live: without this the card (and its full-window click-catcher) never closed.
                 self.profile = None;

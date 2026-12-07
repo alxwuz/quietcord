@@ -170,6 +170,10 @@ pub struct VoiceRow {
     /// "Connecting…", "Voice Connected", "Reconnecting…"
     pub status: String,
     pub encrypted: bool,
+    /// Names of the people talking right now, comma-separated (empty when nobody is).
+    pub speaking: String,
+    pub muted: bool,
+    pub deafened: bool,
 }
 
 /// One reaction under a message; clicking it toggles your own.
@@ -281,6 +285,8 @@ pub enum Intent {
     LeaveVoice,
     /// The open DM's call button: start a call (and ring) or join the running one.
     Call,
+    ToggleMute,
+    ToggleDeafen,
     /// "online", "idle", "dnd" or "invisible".
     SetStatus(String),
     /// A row on screen shows this image; `width`×`height` physical pixels. Asked once per URL.
@@ -822,6 +828,9 @@ fn apply(w: &MainWindow, u: Update) {
                 w.set_voice_title(v.title.into());
                 w.set_voice_status(v.status.into());
                 w.set_voice_encrypted(v.encrypted);
+                w.set_voice_speaking(v.speaking.into());
+                w.set_voice_muted(v.muted);
+                w.set_voice_deafened(v.deafened);
                 w.set_in_voice(true);
             }
             None => w.set_in_voice(false),
@@ -1157,6 +1166,10 @@ fn wire(w: &MainWindow, on_intent: Rc<dyn Fn(Intent)>) {
     w.on_leave_voice(move || f(Intent::LeaveVoice));
     let f = on_intent.clone();
     w.on_call_clicked(move || f(Intent::Call));
+    let f = on_intent.clone();
+    w.on_toggle_mute(move || f(Intent::ToggleMute));
+    let f = on_intent.clone();
+    w.on_toggle_deafen(move || f(Intent::ToggleDeafen));
     let f = on_intent.clone();
     w.on_set_status(move |s| f(Intent::SetStatus(s.to_string())));
     w.on_open_link(move |l| on_intent(Intent::OpenLink(l.to_string())));

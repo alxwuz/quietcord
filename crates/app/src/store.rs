@@ -423,6 +423,27 @@ impl Store {
         }
     }
 
+    /// Best-effort display name for a user id (voice speakers): DM recipients, the loaded member
+    /// list, then the open channel's authors; the id itself if nothing knows them.
+    pub fn user_name(&self, id: u64) -> String {
+        let dm = self.dms.iter().flat_map(|c| &c.recipients).find(|r| r.id == id).map(|r| {
+            r.global_name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| r.username.clone())
+        });
+        let member = || {
+            self.members.as_ref()?.rows.values().find_map(|it| {
+                it.member.as_ref().filter(|m| m.user.id == id).map(|m| m.name().to_owned())
+            })
+        };
+        let author = || {
+            self.open.as_ref()?.entries.iter().find_map(|e| {
+                (e.msg.author.id == id).then(|| e.msg.author.display_name().to_owned())
+            })
+        };
+        dm.or_else(member).or_else(author).unwrap_or_else(|| {
+            if id == self.me { self.me_name.clone() } else { id.to_string() }
+        })
+    }
+
     /// The active call in a DM, if any.
     pub fn dm_call(&self, channel: u64) -> Option<&DmCall> {
         self.calls.get(&channel)
