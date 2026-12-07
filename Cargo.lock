@@ -5373,7 +5373,13 @@ name = "voice"
 version = "0.1.0"
 dependencies = [
  "fastrand",
+ "futures-util",
+ "model",
  "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

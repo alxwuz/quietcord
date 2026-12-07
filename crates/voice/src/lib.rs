@@ -4,6 +4,10 @@
 //! Layers, bottom up:
 //! * [`rtp`]: RTP framing and the transport AEAD (`aead_aes256_gcm_rtpsize`).
 //! * [`ipdisc`]: UDP IP discovery.
+//! * [`proto`]: voice gateway v8 messages, JSON and binary (DAVE).
+//! * [`conn`]: the voice gateway connection task (heartbeat, resume, close codes).
 
+pub mod conn;
 pub mod ipdisc;
+pub mod proto;
 pub mod rtp;
