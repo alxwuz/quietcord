@@ -188,11 +188,13 @@ fn main() {
     }
     apply(&w, Update::Messages(MsgOp::Reset(rows)));
     apply(&w, Update::Typing("alice is typing…".into()));
+    apply(&w, Update::SelfAudio { muted: true, deafened: false });
     apply(
         &w,
         Update::Me {
             name: "me".into(),
             status: "dnd".into(),
+            avatar: "avatar:me".into(),
         },
     );
     apply(&w, Update::MembersShown(true));

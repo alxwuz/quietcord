@@ -278,6 +278,7 @@ impl Session {
     fn set_mute_deaf(&mut self, muted: bool, deafened: bool) {
         self.muted = muted || deafened;
         self.deafened = deafened;
+        self.emit(ui::Update::SelfAudio { muted: self.muted, deafened: self.deafened });
         let target = match &self.voice {
             Voice::InCall { guild, channel, audio, .. } => {
                 if let Some(a) = audio {
@@ -492,7 +493,9 @@ impl Session {
         self.emit(ui::Update::Me {
             name,
             status: self.store.my_status.clone(),
+            avatar: view::avatar_url(&self.store.me_author(), 64),
         });
+        self.emit(ui::Update::SelfAudio { muted: self.muted, deafened: self.deafened });
         if let Some(c) = self.auto_open.take() {
             if let Some(g) = self.store.guild_of(c) {
                 (self.guild, self.channel) = (g, None);
@@ -730,7 +733,8 @@ impl Session {
                 let _ = self.gw.send(presence_payload(&st));
                 self.store.my_status = st.clone();
                 let name = self.store.me_name().to_owned();
-                self.emit(ui::Update::Me { name, status: st });
+                let avatar = view::avatar_url(&self.store.me_author(), 64);
+                self.emit(ui::Update::Me { name, status: st, avatar });
             }
             ui::Intent::OpenProfile(user) => {
                 let Some(view) = view::profile(&self.store, self.guild, user, None) else {

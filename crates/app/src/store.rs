@@ -1020,6 +1020,17 @@ impl Store {
         &self.me_name
     }
 
+    /// Ourselves as a message author (for the avatar URL).
+    pub fn me_author(&self) -> model::message::Author {
+        model::message::Author {
+            id: self.me,
+            username: self.me_name.clone(),
+            global_name: None,
+            bot: false,
+            avatar: self.me_avatar.clone(),
+        }
+    }
+
     pub fn member_list(&self) -> Option<&MemberList> {
         self.members.as_ref()
     }

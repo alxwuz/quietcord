@@ -128,7 +128,7 @@ pub fn channel_rows(s: &Store, guild: Option<u64>) -> (String, Vec<ChannelRow>) 
         if let Some(c) = cat {
             rows.push(ChannelRow {
                 id: None,
-                title: c.title(),
+                title: c.title().to_uppercase(),
                 kind: ui::ChannelKind::Header,
                 unread: false,
                 mentions: 0,

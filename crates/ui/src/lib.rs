@@ -232,7 +232,11 @@ pub enum Update {
     Me {
         name: String,
         status: String,
+        /// Your avatar's image URL.
+        avatar: String,
     },
+    /// Your mic / headset state, shown in the user panel in and out of calls.
+    SelfAudio { muted: bool, deafened: bool },
     /// Open (or refresh) the profile popup; `None` closes it.
     Profile(Option<ProfileRow>),
     Guilds(Vec<GuildRow>),
@@ -376,6 +380,9 @@ fn image_arrived(w: &MainWindow, url: String, pixels: Option<(u32, u32, Vec<u8>)
             g.icon = img.clone();
             guilds.set_row_data(i, g);
         }
+    }
+    if w.get_me_avatar_url() == url.as_str() {
+        w.set_me_avatar(img.clone());
     }
     let mut p = w.get_profile();
     if p.avatar_url == url {
@@ -724,7 +731,18 @@ fn apply(w: &MainWindow, u: Update) {
             w.set_notice("".into());
             w.set_typing("".into());
             w.set_has_channel(title.is_some());
-            w.set_chat_title(title.unwrap_or_default().into());
+            // "# name" = a server channel: the header draws a hashtag icon and the composer says "Message #name".
+            let t = title.unwrap_or_default();
+            match t.strip_prefix("# ") {
+                Some(name) => {
+                    w.set_chat_is_channel(true);
+                    w.set_chat_title(name.into());
+                }
+                None => {
+                    w.set_chat_is_channel(false);
+                    w.set_chat_title(t.into());
+                }
+            }
             if let Some(m) = IDS.with(|i| i.borrow().messages.clone()) {
                 m.set_vec(vec![]);
             }
@@ -747,9 +765,15 @@ fn apply(w: &MainWindow, u: Update) {
             }
         }
         Update::MembersShown(on) => w.set_has_members(on),
-        Update::Me { name, status } => {
+        Update::Me { name, status, avatar } => {
             w.set_me_name(name.into());
             w.set_me_status(status.into());
+            w.set_me_avatar(cached(&avatar));
+            w.set_me_avatar_url(avatar.into());
+        }
+        Update::SelfAudio { muted, deafened } => {
+            w.set_voice_muted(muted);
+            w.set_voice_deafened(deafened);
         }
         Update::Profile(p) => match p {
             Some(p) => {

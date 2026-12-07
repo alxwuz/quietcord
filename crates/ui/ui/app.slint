@@ -68,6 +68,11 @@ global Icons {
     out property <string> mic-off: "M19 11h-1.7c0 .74-.16 1.43-.43 2.05l1.23 1.23c.56-.98.9-2.09.9-3.28zm-4.02.17c0-.06.02-.11.02-.17V5c0-1.66-1.34-3-3-3S9 3.34 9 5v.18l5.98 5.99zM4.27 3L3 4.27l6.01 6.01V11c0 1.66 1.33 3 2.99 3 .22 0 .44-.03.65-.08l1.66 1.66c-.71.33-1.5.52-2.31.52-2.76 0-5.3-2.1-5.3-5.1H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c.91-.13 1.77-.45 2.54-.9L19.73 21 21 19.73 4.27 3z";
     out property <string> headset: "M12 1c-4.97 0-9 4.03-9 9v7c0 1.66 1.34 3 3 3h3v-8H5v-2c0-3.87 3.13-7 7-7s7 3.13 7 7v2h-4v8h3c1.66 0 3-1.34 3-3v-7c0-4.97-4.03-9-9-9z";
     out property <string> headset-off: "M12 4c3.87 0 7 3.13 7 7v2h-2.92L21 17.92V11c0-4.97-4.03-9-9-9-1.95 0-3.76.62-5.23 1.68l1.44 1.44C9.3 4.41 10.6 4 12 4zM2.27 1.72L1 3l3.33 3.32C3.49 7.68 3 9.29 3 11v7c0 1.66 1.34 3 3 3h3v-8H5v-2c0-1.17.29-2.26.79-3.22L15 17v4h3c.3 0 .59-.06.86-.14L21 23l1.27-1.27-20-20.01z";
+    out property <string> hashtag: "M9.41 21l.71-4h-4l.35-2h4l1.06-6h-4l.35-2h4l.71-4h2l-.71 4h6l.71-4h2l-.71 4h4l-.35 2h-4l-1.06 6h4l-.35 2h-4l-.71 4h-2l.71-4h-6l-.71 4h-2zm2.47-6h6l1.06-6h-6l-1.06 6z";
+    out property <string> speaker: "M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.850-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z";
+    out property <string> people: "M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5c-1.66 0-3 1.34-3 3s1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5C6.34 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z";
+    out property <string> add-circle: "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm5 11h-4v4h-2v-4H7v-2h4V7h2v4h4v2z";
+    out property <string> chat: "M20 2H4c-1.1 0-1.99.9-1.99 2L2 22l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z";
     out property <string> phone:"M6.62 10.79c1.44 2.83 3.76 5.14 6.59 6.59l2.2-2.2c.27-.27.67-.36 1.02-.24 1.12.37 2.33.57 3.57.57.55 0 1 .45 1 1V20c0 .55-.45 1-1 1-9.39 0-17-7.61-17-17 0-.55.45-1 1-1h3.5c.55 0 1 .45 1 1 0 1.25.2 2.45.57 3.57.11.35.03.74-.25 1.02l-2.2 2.2z";
     out property <string> lock:"M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z";
 }
@@ -140,22 +145,31 @@ component GuildButton inherits Rectangle {
 component ChannelButton inherits Rectangle {
     in property <ChannelItem> item;
     callback clicked;
-    height: 32px;
-    background: item.selected ? Theme.hover : ta.has-hover && item.kind != 0 ? Theme.hover : transparent;
+    height: item.kind == 0 ? 40px : 34px;
+    background: item.selected ? #404249 : ta.has-hover && item.kind != 0 ? #35373c : transparent;
     border-radius: 4px;
     accessible-role: button; // must be constant; headers are announced by label
     accessible-label: (item.kind == 0 ? "Category " : "") + item.title + (item.status >= 0 ? ", " + Names.status(item.status) : "") + (item.call == 2 ? ", calling you" : item.call == 1 ? ", call in progress" : "") + (item.mentions > 0 ? ", " + item.mentions + " mentions" : item.unread ? ", unread" : "");
     HorizontalLayout {
-        padding-left: item.kind == 0 ? 6px : 12px;
+        padding-left: item.kind == 0 ? 6px : 8px;
         padding-right: 8px;
         spacing: 6px;
         if item.status >= 0: VerticalLayout { alignment: center; StatusDot { status: item.status; } }
+        // drawn channel icons: # for text, a speaker for voice (DMs and headers have none)
+        if item.kind == 1 || item.kind == 2: VerticalLayout {
+            alignment: center;
+            Icon {
+                commands: item.kind == 1 ? Icons.hashtag : Icons.speaker; width: 18px; height: 18px;
+                fill: item.selected || item.unread ? Theme.text : #80848e;
+            }
+        }
         Text {
-            text: (item.kind == 1 ? "# " : item.kind == 2 ? "🔊 " : "") + item.title; // kind 3 (DM) has no prefix
-            color: item.unread || item.mentions > 0 || item.selected ? Theme.bright : Theme.muted;
-            font-size: item.kind == 0 ? 11px : 14px;
-            font-weight: item.unread || item.kind == 0 ? 700 : 400;
-            vertical-alignment: center;
+            text: item.title; // category headers arrive upper-cased from the app
+            color: item.selected ? Theme.bright : item.unread || item.mentions > 0 ? Theme.bright : item.kind == 0 ? Theme.muted : #949ba4;
+            font-size: item.kind == 0 ? 11px : 15px;
+            font-weight: item.kind == 0 ? 700 : item.unread || item.selected ? 600 : 500;
+            letter-spacing: item.kind == 0 ? 0.3px : 0px;
+            vertical-alignment: item.kind == 0 ? bottom : center;
             overflow: elide;
         }
         if item.call > 0: VerticalLayout {
@@ -427,6 +441,7 @@ export component MainWindow inherits Window {
     in property <bool> home-selected;
     in property <bool> has-channel;
     in property <string> chat-title;
+    in property <bool> chat-is-channel;
     in property <[MessageItem]> messages;
     in property <string> typing;
     // 0 none, 1 replying, 2 editing, 3 confirm delete
@@ -481,6 +496,11 @@ export component MainWindow inherits Window {
     in-out property <bool> show-members: true;
     in property <string> me-name;
     in property <string> me-status: "online";
+    in property <image> me-avatar;
+    in property <string> me-avatar-url;
+    changed me-avatar-url => {
+        if root.me-avatar-url != "" && root.me-avatar.width == 0 { root.need-image(root.me-avatar-url, round(32px / 1phx), round(32px / 1phx)); }
+    }
     in property <bool> profile-open;
     in property <ProfileItem> profile;
     private property <bool> status-menu: false;
@@ -503,14 +523,17 @@ export component MainWindow inherits Window {
                     height: 48px;
                     accessible-role: button;
                     accessible-label: "Direct messages";
+                    // selected pill on the left edge, like the server buttons
+                    Rectangle { x: 0; width: 4px; height: root.home-selected ? 40px : home.has-hover ? 20px : 0px; y: (parent.height - self.height) / 2; background: Theme.bright; border-radius: 2px; }
                     Rectangle {
                         width: 48px; height: 48px;
                         background: root.home-selected || home.has-hover ? Theme.accent : Theme.main;
                         border-radius: root.home-selected || home.has-hover ? 16px : 24px;
-                        Text { text: "DM"; color: Theme.bright; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                        Icon { commands: Icons.chat; width: 24px; height: 24px; fill: root.home-selected || home.has-hover ? Theme.bright : Theme.text; }
                     }
                     home := TouchArea { clicked => { root.guild-clicked(-1); } }
                 }
+                Rectangle { height: 2px; Rectangle { width: 32px; height: 2px; border-radius: 1px; background: Theme.hover; } }
                 ListView {
                     for g[i] in root.guilds: GuildButton {
                         item: g;
@@ -527,6 +550,7 @@ export component MainWindow inherits Window {
                 Rectangle {
                     height: 48px;
                     Text { x: 16px; text: root.side-title; color: Theme.bright; font-size: 15px; font-weight: 700; vertical-alignment: center; overflow: elide; width: parent.width - 32px; }
+                    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.rail; }
                 }
                 ListView {
                     for c[i] in root.channels: ChannelButton { item: c; clicked => { root.channel-clicked(i); } }
@@ -591,24 +615,58 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                // user panel: your name and status; click to change status
+                // user panel: avatar with status, name; mic and headset (also before joining a call)
                 Rectangle {
                     height: 52px;
                     background: #232428;
-                    accessible-role: button;
-                    accessible-label: "Status: " + root.me-status + ". Change status";
-                    me-ta := TouchArea { clicked => { root.status-menu = !root.status-menu; } }
                     HorizontalLayout {
-                        padding-left: 12px; padding-right: 12px; spacing: 10px;
-                        VerticalLayout { alignment: center; StatusDot {
-                            status: root.me-status == "online" ? 1 : root.me-status == "idle" ? 2 : root.me-status == "dnd" ? 3 : 0;
-                        } }
+                        padding-left: 8px; padding-right: 8px; spacing: 4px;
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            border-radius: 4px;
+                            background: me-ta.has-hover ? #35373c : transparent;
+                            accessible-role: button;
+                            accessible-label: "Status: " + root.me-status + ". Change status";
+                            accessible-action-default => { root.status-menu = !root.status-menu; }
+                            me-ta := TouchArea { clicked => { root.status-menu = !root.status-menu; } }
+                            HorizontalLayout {
+                                padding-left: 4px; spacing: 8px;
+                                VerticalLayout { alignment: center; Rectangle {
+                                    width: 32px; height: 32px;
+                                    Avatar { width: 32px; source: root.me-avatar; }
+                                    Rectangle { x: 20px; y: 20px; width: 14px; height: 14px; border-radius: 7px; background: #232428;
+                                        StatusDot { status: root.me-status == "online" ? 1 : root.me-status == "idle" ? 2 : root.me-status == "dnd" ? 3 : 0; } }
+                                } }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Text { text: root.me-name; color: Theme.bright; font-size: 14px; font-weight: 600; overflow: elide; }
+                                    Text {
+                                        text: root.me-status == "dnd" ? "Do Not Disturb" : root.me-status == "idle" ? "Idle" : root.me-status == "invisible" ? "Invisible" : "Online";
+                                        color: Theme.muted; font-size: 11px; overflow: elide;
+                                    }
+                                }
+                            }
+                        }
                         VerticalLayout {
                             alignment: center;
-                            Text { text: root.me-name; color: Theme.bright; font-size: 14px; font-weight: 700; overflow: elide; }
-                            Text {
-                                text: root.me-status == "dnd" ? "Do Not Disturb" : root.me-status == "idle" ? "Idle" : root.me-status == "invisible" ? "Invisible" : "Online";
-                                color: Theme.muted; font-size: 11px;
+                            Rectangle {
+                                width: 32px; height: 32px; border-radius: 4px;
+                                background: pm.has-hover ? #35373c : transparent;
+                                accessible-role: button; accessible-label: root.voice-muted ? "Unmute" : "Mute";
+                                accessible-action-default => { root.toggle-mute(); }
+                                Icon { commands: root.voice-muted ? Icons.mic-off : Icons.mic; width: 20px; height: 20px; fill: root.voice-muted ? Theme.danger : #b5bac1; }
+                                pm := TouchArea { clicked => { root.toggle-mute(); } }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 32px; height: 32px; border-radius: 4px;
+                                background: pd.has-hover ? #35373c : transparent;
+                                accessible-role: button; accessible-label: root.voice-deafened ? "Undeafen" : "Deafen";
+                                accessible-action-default => { root.toggle-deafen(); }
+                                Icon { commands: root.voice-deafened ? Icons.headset-off : Icons.headset; width: 20px; height: 20px; fill: root.voice-deafened ? Theme.danger : #b5bac1; }
+                                pd := TouchArea { clicked => { root.toggle-deafen(); } }
                             }
                         }
                     }
@@ -629,7 +687,8 @@ export component MainWindow inherits Window {
                 visible: root.has-channel;
                 Rectangle {
                     height: 48px;
-                    Text { x: 16px; text: root.chat-title; color: Theme.bright; font-size: 15px; font-weight: 700; vertical-alignment: center; overflow: elide; width: parent.width - 96px - (root.call-button > 0 ? 110px : 0px); }
+                    if root.chat-is-channel: Icon { x: 16px; y: (parent.height - self.height) / 2; commands: Icons.hashtag; width: 22px; height: 22px; fill: #80848e; }
+                    Text { x: root.chat-is-channel ? 44px : 16px; text: root.chat-title; color: Theme.bright; font-size: 16px; font-weight: 600; vertical-alignment: center; overflow: elide; width: parent.width - 96px - (root.call-button > 0 ? 110px : 0px); }
                     if root.call-button > 0: Rectangle {
                         x: parent.width - self.width - (root.has-members ? 96px : 12px); width: 100px; height: 26px; border-radius: 4px;
                         background: callta.has-hover ? #1a7f45 : #23a55a;
@@ -644,14 +703,16 @@ export component MainWindow inherits Window {
                         callta := TouchArea { mouse-cursor: pointer; clicked => { root.call-clicked(); } }
                     }
                     if root.has-members: Rectangle {
-                        x: parent.width - self.width - 12px; width: 72px; height: 26px; border-radius: 4px;
-                        background: mt.has-hover || root.show-members ? Theme.hover : transparent;
+                        x: parent.width - self.width - 12px; width: 32px; height: 32px; border-radius: 4px;
+                        background: mt.has-hover ? Theme.hover : transparent;
                         accessible-role: button;
                         accessible-label: root.show-members ? "Hide member list" : "Show member list";
                         accessible-action-default => { root.show-members = !root.show-members; }
-                        Text { text: "Members"; color: Theme.text; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                        Icon { commands: Icons.people; width: 22px; height: 22px; fill: root.show-members ? Theme.bright : #b5bac1; }
                         mt := TouchArea { clicked => { root.show-members = !root.show-members; } }
                     }
+                    // the header's bottom edge
+                    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.rail; }
                 }
                 list := ListView {
                     changed content-y => { if self.content-y > -40px { root.load-older(); } }
@@ -700,12 +761,21 @@ export component MainWindow inherits Window {
                             }
                             HorizontalLayout {
                             spacing: 8px;
-                            if root.can-send: VerticalLayout { alignment: start; Action { label: "Attach a file"; glyph: "+"; clicked => { root.attach(); } } }
+                            if root.can-send: VerticalLayout {
+                                alignment: start;
+                                Rectangle {
+                                    width: 24px; height: 24px;
+                                    accessible-role: button; accessible-label: "Attach a file";
+                                    accessible-action-default => { root.attach(); }
+                                    Icon { commands: Icons.add-circle; width: 24px; height: 24px; fill: atta.has-hover ? Theme.bright : #b5bac1; }
+                                    atta := TouchArea { mouse-cursor: pointer; clicked => { root.attach(); } }
+                                }
+                            }
                             Rectangle {
                                 height: min(max(input.preferred-height, 24px), 140px);
                                 clip: true;
                                 if input.text == "": Text {
-                                    text: root.can-send ? "Message" : "You do not have permission to send messages in this channel.";
+                                    text: !root.can-send ? "You do not have permission to send messages in this channel." : root.chat-is-channel ? "Message #" + root.chat-title : "Message @" + root.chat-title;
                                     color: Theme.muted; font-size: 15px; width: parent.width; horizontal-alignment: left; vertical-alignment: center;
                                     overflow: elide;
                                 }
