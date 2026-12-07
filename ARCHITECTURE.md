@@ -222,6 +222,9 @@ member search, role colours from gradient roles, mutual servers/friends on the c
   and goes out with the next message as `multipart/form-data` (`payload_json` + `files[0]`). Local limit
   25 MB; Discord enforces the account's real limit (413 is shown as "too large for your account").
 
+* **Embeds** (added 2026-12-07) render as cards: colour bar, author (or provider), title (a link when it has an
+  http(s) url), description and field values through the same safe markdown as messages, footer. Image-only
+  embeds make no card; their image is the row's one thumbnail, as before.
 * **Server icons** (added 2026-12-07) use the same path: the rail asks for `icons/{id}/{hash}.png?size=96`
   when a button is created; initials show until it arrives.
 * **Reactions** are chips that toggle that exact emoji (`Emoji::api_key`: unicode, or `name:id`).
@@ -324,7 +327,7 @@ like these; `cargo run -p model --example parse_ready -- <dump>` parses a READY 
 |---|---|---|
 | `CLIENT_BUILD_NUMBER` and versions in `model/src/props.rs` | `400000` is a placeholder; stale values are an anti-abuse signal | Refresh from the current official client before a release |
 | Fixtures in `crates/gateway/tests/fixtures` | Synthetic | Real READY dumps hold private data (names, ids, DMs); the `live_ready_shape` test copies the verified structure with invented values instead |
-| Permission algorithm | Unit-tested; read-only channels are hidden from sending only by the server's 403 | Compare visible channels with the official client |
+| Permission algorithm | Found live: channels you can see under a category you cannot see were dropped with the category (20 in one server); now listed under its header, like the official client. Read-only channels are still only caught by the server's 403 | Compare visible channels with the official client per server |
 | Message list scrolling on long sessions | Basic use fine on real data | Watch for drift in long scroll-back |
 | WebP via WIC on Windows 10 | Only Windows 11 checked | Check on Windows 10 |
 | `MESSAGE_UPDATE`, typing `member` shape | Not captured in the trace session | Check with the trace on |

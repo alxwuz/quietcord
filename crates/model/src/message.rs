@@ -78,16 +78,45 @@ pub struct EmbedMedia {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 pub struct Embed {
+    /// "rich", "image", "gifv", "video", "article", "link", ...
+    #[serde(rename = "type", default)]
+    pub kind: String,
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
     pub url: Option<String>,
+    /// RGB side-bar colour.
+    #[serde(default)]
+    pub color: Option<u32>,
+    #[serde(default)]
+    pub author: Option<EmbedText>,
+    #[serde(default)]
+    pub provider: Option<EmbedText>,
+    #[serde(default)]
+    pub footer: Option<EmbedText>,
+    #[serde(default)]
+    pub fields: Vec<EmbedField>,
     #[serde(default)]
     pub image: Option<EmbedMedia>,
     #[serde(default)]
     pub thumbnail: Option<EmbedMedia>,
+}
+
+/// `author` / `provider` carry `name`, `footer` carries `text`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct EmbedText {
+    #[serde(default, alias = "text")]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct EmbedField {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub value: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]

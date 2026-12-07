@@ -91,3 +91,32 @@ within the +10% gate): ~1.6 MB more private memory (decoded images, CDN connecti
 in the working set. Threads back to 6.
 Release `quietcord.exe` 13.6 MB (M4: 13.4). New dependencies: `bytes` (already compiled via reqwest); `windows`
 0.62 gains two features (already compiled for accessibility).
+
+## First run against real Discord (2026-12-07)
+
+A real account on a home Windows 11 PC (not CI): 10 servers (906 channels; several large community servers),
+40 DMs, release build with the READY fix (`d24ffc3`), window open on a real display. Same script and scenarios as above;
+the channel-open run used a busy image channel (`QUIETCORD_OPEN_CHANNEL`). No trace enabled.
+
+| Date | Label | WS MB | Private MB | Peak MB | CPU % | Ctx/s | Threads | Account |
+|---|---|---|---|---|---|---|---|---|
+| 2026-12-07 | idle, no channel open | 60.8 | 18.7 | 62.4 | 1.523 | 3.76 | 9 | real, 10 servers |
+| 2026-12-07 | idle, channel open: 50 messages + member list + images | 53.2 | 15.8 | 53.4 | 0.990 | 2.96 | 9 | real, 10 servers |
+
+**Not comparable with the CI rows** (different machine, real payloads, real display), so this is the new real-world
+baseline rather than a regression check. Against the targets in ARCHITECTURE.md section 1:
+
+* **Working set 53-61 MB vs the 60 MB budget**: at the line. Private bytes (16-19 MB, CI: 8-12) are well inside;
+  most of the working set is shared images (system DLLs, WIC codecs, fonts, display driver) on a real desktop.
+  Only 4 MB of private memory separates this from the 5-server fake-gateway runs, so the 10 real servers' state is cheap.
+* **Idle is not heartbeat-only**: ~1-1.5 % CPU and ~3-4 context switches/s, mostly on the UI thread (`/0`, 0.6-2.6/s)
+  and the network thread (`/1`, 1.8-2.4/s). The fake gateway sends nothing between heartbeats; a real account in
+  large servers receives a steady stream of `PRESENCE_UPDATE`, `TYPING_START`, `VOICE_STATE_UPDATE`,
+  `CHANNEL_UNREAD_UPDATE` and similar. **Suspected cause (not yet profiled):** `Session::on_dispatch` calls
+  `refresh()` (rebuilds guild + channel rows and pushes them to the UI) for every dispatch that is not a message,
+  typing or member-list diff, including presence updates that change nothing visible. Next step: count dispatches
+  by type over the sample window (`QUIETCORD_TRACE`) and only refresh on diffs that change a visible row.
+* The idle run being larger than the channel-open run is within run-to-run variation on a desktop that is also
+  doing other work; repeat runs are needed before reading anything into it.
+
+Release `quietcord.exe` (MSVC, static CRT, built locally): 13.7 MiB.

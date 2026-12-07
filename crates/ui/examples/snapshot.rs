@@ -27,6 +27,7 @@ fn row(id: u64, author: &str, body: &str) -> MessageRow {
         raw: body.into(),
         reply: String::new(),
         extras: String::new(),
+        embeds: vec![],
         reactions: vec![],
         author_id: id + 100,
         state: SendState::Sent,
@@ -136,6 +137,15 @@ fn main() {
         ReactionChip { label: ":ferris:".into(), count: 4, me: false, key: "ferris:42".into() },
     ];
     rows[3].extras = "📎 report.pdf (12 KB)".into();
+    rows[0].embeds = vec![EmbedCard {
+        color: Some(0x5865f2),
+        author: "docs.rs".into(),
+        title: "std::vec::Vec".into(),
+        url: "https://doc.rust-lang.org/std/vec/struct.Vec.html".into(),
+        body: "A contiguous **growable** array type.".into(),
+        fields: vec![("Since".into(), "1.0.0".into())],
+        footer: "Rust documentation".into(),
+    }];
     rows[1].thumb = Some(Thumb {
         url: "thumb:cat.png".into(),
         open: "https://cdn.example/cat.png".into(),

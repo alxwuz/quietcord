@@ -67,6 +67,46 @@ fn main() {
         r.merged_presences.friends.len(),
         r.presences.len()
     );
+    // Channel visibility per guild, as the client computes it (VIEW_CHANNEL with my roles).
+    let me: u64 = r.user.id.parse().unwrap_or(0);
+    for (i, g) in r.guilds.iter().enumerate() {
+        let roles: Vec<u64> = r
+            .merged_members
+            .get(i)
+            .and_then(|m| m.iter().find(|m| m.user_id == Some(me)))
+            .map(|m| m.roles.clone())
+            .unwrap_or_default();
+        let view = |c: &model::guild::Channel| {
+            model::guild::compute_permissions(g, me, &roles, Some(c))
+                .has(model::guild::Permissions::VIEW_CHANNEL)
+        };
+        let chans: Vec<_> = g
+            .channels
+            .iter()
+            .filter(|c| c.kind != model::guild::ChannelKind::Category)
+            .collect();
+        let hidden: Vec<_> = chans.iter().filter(|c| !view(c)).collect();
+        let orphan = chans
+            .iter()
+            .filter(|c| {
+                c.parent_id.is_some_and(|p| {
+                    g.channels
+                        .iter()
+                        .find(|x| x.id == p)
+                        .is_some_and(|cat| !view(cat))
+                })
+            })
+            .filter(|c| view(c))
+            .count();
+        println!(
+            "guild {:<24} channels {:>4}  hidden {:>4}  visible-but-category-hidden {:>3}  my roles {}",
+            g.name().chars().take(24).collect::<String>(),
+            chans.len(),
+            hidden.len(),
+            orphan,
+            roles.len()
+        );
+    }
     println!(
         "sessions            {} (status \"{}\")",
         r.sessions.len(),

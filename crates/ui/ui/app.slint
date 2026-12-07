@@ -50,6 +50,11 @@ global Names {
 }
 
 export struct ReactionItem { label: string, count: int, me: bool }
+export struct EmbedFieldItem { name: string, value: styled-text }
+export struct EmbedItem {
+    has-color: bool, color: color, author: string, title: string, url: string,
+    body: styled-text, has-body: bool, fields: [EmbedFieldItem], footer: string,
+}
 
 // Icons are drawn as paths (24×24 view box), not font glyphs: arrows like ↩ are missing from
 // Segoe UI and rendered as nothing on a real machine.
@@ -71,7 +76,7 @@ component Icon inherits Path {
 // Images are loaded only for rows on screen: a row asks for its `*-url`s while their image is empty.
 export struct MessageItem {
     author: string, time: string, body: styled-text, reply: string,
-    extras: string, reactions: [ReactionItem], state: int, edited: bool, own: bool,
+    extras: string, embeds: [EmbedItem], reactions: [ReactionItem], state: int, edited: bool, own: bool,
     avatar: image, avatar-url: string,
     thumb: image, thumb-url: string, thumb-open: string, thumb-w: length, thumb-h: length,
 }
@@ -166,6 +171,43 @@ component Action inherits Rectangle {
     ta := TouchArea { clicked => { root.clicked(); } }
 }
 
+// A rich embed: colour bar, author, title (a link when it has a url), description, fields, footer.
+component EmbedView inherits Rectangle {
+    in property <EmbedItem> item;
+    callback link(string);
+    background: #2b2d31;
+    border-radius: 4px;
+    max-width: 520px;
+    clip: true;
+    accessible-role: groupbox;
+    accessible-label: item.title != "" ? item.title : item.author;
+    HorizontalLayout {
+        Rectangle { width: 4px; background: item.has-color ? item.color : #1e1f22; }
+        VerticalLayout {
+            padding: 10px; padding-left: 12px; spacing: 4px;
+            if item.author != "": Text { text: item.author; color: Theme.bright; font-size: 12px; font-weight: 600; wrap: word-wrap; }
+            if item.title != "": Text {
+                text: item.title; font-size: 15px; font-weight: 700; wrap: word-wrap;
+                color: item.url != "" ? Theme.link : Theme.bright;
+                accessible-role: button; // must be constant; a title without a link does nothing when activated
+                accessible-action-default => { if item.url != "" { root.link(item.url); } }
+                TouchArea { enabled: item.url != ""; mouse-cursor: item.url != "" ? pointer : default; clicked => { root.link(item.url); } }
+            }
+            if item.has-body: StyledText {
+                text: item.body; default-color: Theme.text; link-color: Theme.link; default-font-size: 14px;
+                selectable: true;
+                link-clicked(l) => { root.link(l); }
+            }
+            for f in item.fields: VerticalLayout {
+                spacing: 1px; padding-top: 2px;
+                Text { text: f.name; color: Theme.bright; font-size: 13px; font-weight: 700; wrap: word-wrap; }
+                StyledText { text: f.value; default-color: Theme.text; link-color: Theme.link; default-font-size: 13px; link-clicked(l) => { root.link(l); } }
+            }
+            if item.footer != "": Text { text: item.footer; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
+        }
+    }
+}
+
 component ReactionChipView inherits Rectangle {
     in property <ReactionItem> item;
     callback clicked;
@@ -245,6 +287,10 @@ component MessageRowView inherits TouchArea {
             default-font-size: 15px;
             selectable: true;
             link-clicked(l) => { root.link(l); }
+        }
+        for e in item.embeds: HorizontalLayout {
+            alignment: start; padding-top: 2px;
+            EmbedView { item: e; link(l) => { root.link(l); } }
         }
         if item.thumb-url != "": HorizontalLayout {
             alignment: start;

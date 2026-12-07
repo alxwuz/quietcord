@@ -117,6 +117,7 @@ pub struct MessageRow {
     /// One-line preview of the message replied to, or empty.
     pub reply: String,
     pub extras: String,
+    pub embeds: Vec<EmbedCard>,
     pub reactions: Vec<ReactionChip>,
     pub author_id: u64,
     pub state: SendState,
@@ -125,6 +126,22 @@ pub struct MessageRow {
     /// Image URL of the author's picture, or empty.
     pub avatar: String,
     pub thumb: Option<Thumb>,
+}
+
+/// The text of one embed (its image, if any, is the row's `thumb`). Markdown fields are already
+/// in the restricted form `StyledText` takes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EmbedCard {
+    /// RGB side bar, `None` = the default grey.
+    pub color: Option<u32>,
+    pub author: String,
+    pub title: String,
+    /// What clicking the title opens (http(s) only; checked again before opening).
+    pub url: String,
+    pub body: String,
+    /// (name, markdown value)
+    pub fields: Vec<(String, String)>,
+    pub footer: String,
 }
 
 /// One reaction under a message; clicking it toggles your own.
@@ -484,6 +501,36 @@ struct Ids {
 
 thread_local! { static IDS: RefCell<Ids> = RefCell::default(); }
 
+fn styled(md: &str) -> slint::StyledText {
+    slint::StyledText::from_markdown(md).unwrap_or_else(|_| slint::StyledText::from_plain_text(md))
+}
+
+fn embed_item(e: &EmbedCard) -> EmbedItem {
+    EmbedItem {
+        has_color: e.color.is_some(),
+        color: slint::Color::from_rgb_u8(
+            (e.color.unwrap_or(0) >> 16) as u8,
+            (e.color.unwrap_or(0) >> 8) as u8,
+            e.color.unwrap_or(0) as u8,
+        ),
+        author: e.author.as_str().into(),
+        title: e.title.as_str().into(),
+        url: e.url.as_str().into(),
+        body: styled(&e.body),
+        has_body: !e.body.is_empty(),
+        fields: slint::ModelRc::new(slint::VecModel::from(
+            e.fields
+                .iter()
+                .map(|(n, v)| EmbedFieldItem {
+                    name: n.as_str().into(),
+                    value: styled(v),
+                })
+                .collect::<Vec<_>>(),
+        )),
+        footer: e.footer.as_str().into(),
+    }
+}
+
 fn item(r: &MessageRow) -> MessageItem {
     let body = slint::StyledText::from_markdown(&r.body)
         .unwrap_or_else(|_| slint::StyledText::from_plain_text(&r.plain));
@@ -493,6 +540,9 @@ fn item(r: &MessageRow) -> MessageItem {
         body,
         reply: r.reply.as_str().into(),
         extras: r.extras.as_str().into(),
+        embeds: slint::ModelRc::new(slint::VecModel::from(
+            r.embeds.iter().map(embed_item).collect::<Vec<_>>(),
+        )),
         reactions: slint::ModelRc::new(slint::VecModel::from(
             r.reactions
                 .iter()
