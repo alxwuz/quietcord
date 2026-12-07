@@ -234,8 +234,35 @@ fn reply_preview(m: &Message) -> String {
     format!("{}: {}", m.author.display_name(), text)
 }
 
-pub fn message_row(s: &Store, guild: Option<u64>, e: &Entry) -> ui::MessageRow {
+/// Consecutive messages by one author within this many minutes share one header (avatar + name).
+const GROUP_MINUTES: i64 = 7;
+
+/// Whether `e` continues `prev`'s group, and the day-separator label above it ("" for none).
+/// A message still being sent has no timestamp yet: it joins its author's group and adds no separator.
+fn grouping(e: &Entry, prev: Option<&Entry>) -> (bool, String) {
     let m = &e.msg;
+    let Some(p) = prev.map(|p| &p.msg) else {
+        return (false, clock::day_label(&m.timestamp));
+    };
+    let (day, pday) = (clock::day(&m.timestamp), clock::day(&p.timestamp));
+    let new_day = matches!((day, pday), (Some(a), Some(b)) if a != b);
+    let close = match (clock::minutes(&m.timestamp), clock::minutes(&p.timestamp)) {
+        (Some(a), Some(b)) => (0..=GROUP_MINUTES).contains(&(a - b)),
+        (None, _) => true,
+        (Some(_), None) => false,
+    };
+    let grouped = !new_day
+        && close
+        && m.author.id == p.author.id
+        && m.referenced_message.is_none()
+        && m.system_text().is_none()
+        && p.system_text().is_none();
+    (grouped, if new_day { clock::day_label(&m.timestamp) } else { String::new() })
+}
+
+pub fn message_row(s: &Store, guild: Option<u64>, e: &Entry, prev: Option<&Entry>) -> ui::MessageRow {
+    let m = &e.msg;
+    let (grouped, day) = grouping(e, prev);
     let names = |kind: Kind, id: u64| -> Option<String> {
         match kind {
             Kind::User => m
@@ -286,22 +313,39 @@ pub fn message_row(s: &Store, guild: Option<u64>, e: &Entry) -> ui::MessageRow {
         edited: m.edited_timestamp.is_some(),
         // System messages cannot be edited, so they get no own-message actions.
         own: m.author.id == s.me && system.is_none(),
-        avatar: avatar_url(&m.author, 64),
+        avatar: avatar_url(&m.author, 80),
         thumb: thumb(m),
+        grouped,
+        day,
+        clock: clock::time(&m.timestamp),
+        system: system.is_some(),
     }
 }
 
 /// Translate a store diff of the open channel into the equivalent list operation.
-pub fn message_op(s: &Store, d: &MsgDiff) -> Option<ui::MsgOp> {
-    let o = s.open_channel()?;
-    let row = |i: usize| o.entries.get(i).map(|e| message_row(s, o.guild, e));
-    Some(match d {
-        MsgDiff::Reset => ui::MsgOp::Reset((0..o.entries.len()).filter_map(row).collect()),
-        MsgDiff::Insert(i) => ui::MsgOp::Insert(*i, row(*i)?),
-        MsgDiff::Set(i) => ui::MsgOp::Set(*i, row(*i)?),
-        MsgDiff::Remove(i) => ui::MsgOp::Remove(*i),
-        MsgDiff::Prepend(n) => ui::MsgOp::Prepend((0..*n).filter_map(row).collect()),
-    })
+/// Grouping depends on the previous message, so inserting, removing or prepending also re-sends the
+/// row after the change (its header or day separator may appear or disappear).
+pub fn message_ops(s: &Store, d: &MsgDiff) -> Vec<ui::MsgOp> {
+    let Some(o) = s.open_channel() else { return vec![] };
+    let row = |i: usize| {
+        o.entries
+            .get(i)
+            .map(|e| message_row(s, o.guild, e, i.checked_sub(1).and_then(|p| o.entries.get(p))))
+    };
+    let set = |i: usize| row(i).map(|r| ui::MsgOp::Set(i, r));
+    match d {
+        MsgDiff::Reset => vec![ui::MsgOp::Reset((0..o.entries.len()).filter_map(row).collect())],
+        MsgDiff::Insert(i) => [row(*i).map(|r| ui::MsgOp::Insert(*i, r)), set(i + 1)]
+            .into_iter()
+            .flatten()
+            .collect(),
+        MsgDiff::Set(i) => set(*i).into_iter().collect(),
+        MsgDiff::Remove(i) => [Some(ui::MsgOp::Remove(*i)), set(*i)].into_iter().flatten().collect(),
+        MsgDiff::Prepend(n) => [Some(ui::MsgOp::Prepend((0..*n).filter_map(row).collect())), set(*n)]
+            .into_iter()
+            .flatten()
+            .collect(),
+    }
 }
 
 pub fn status(s: Status) -> ui::Status {
@@ -576,5 +620,45 @@ mod tests {
         assert_eq!(typing_text(&["A"]), "A is typing…");
         assert_eq!(typing_text(&["A", "B"]), "A and B are typing…");
         assert_eq!(typing_text(&["A", "B", "C"]), "Several people are typing…");
+    }
+}
+
+#[cfg(test)]
+mod grouping_tests {
+    use super::*;
+
+    fn entry(author: u64, ts: &str, kind: u8, reply: bool) -> Entry {
+        let mut v = serde_json::json!({
+            "id": "1", "channel_id": "2", "content": "x", "type": kind, "timestamp": ts,
+            "author": {"id": author.to_string(), "username": "u"},
+        });
+        if reply {
+            v["referenced_message"] = serde_json::json!({"id": "9", "channel_id": "2", "content": "q",
+                "timestamp": ts, "author": {"id": "5", "username": "v"}});
+        }
+        Entry { msg: serde_json::from_value(v).unwrap(), state: SendState::Sent, nonce: None }
+    }
+
+    #[test]
+    fn groups_by_author_time_and_day() {
+        let a = entry(1, "2026-12-04T10:00:00+00:00", 0, false);
+        let (g, day) = grouping(&a, None);
+        assert!(!g && !day.is_empty(), "first row: header and a day separator");
+        // Same author 5 minutes later: grouped, no separator.
+        let b = entry(1, "2026-12-04T10:05:00+00:00", 0, false);
+        assert_eq!(grouping(&b, Some(&a)), (true, String::new()));
+        // 10 minutes later: new header.
+        let c = entry(1, "2026-12-04T10:15:00+00:00", 0, false);
+        assert!(!grouping(&c, Some(&b)).0);
+        // Another author, a reply, a system message: never grouped.
+        assert!(!grouping(&entry(2, "2026-12-04T10:16:00+00:00", 0, false), Some(&c)).0);
+        assert!(!grouping(&entry(1, "2026-12-04T10:16:00+00:00", 0, true), Some(&c)).0);
+        assert!(!grouping(&entry(1, "2026-12-04T10:16:00+00:00", 1, false), Some(&c)).0);
+        // A new day: separator, header.
+        let d = entry(1, "2026-12-09T10:16:00+00:00", 0, false);
+        let (g, day) = grouping(&d, Some(&c));
+        assert!(!g && day.ends_with("2026"));
+        // A message being sent (no timestamp yet) joins its author's group.
+        assert_eq!(grouping(&entry(1, "", 0, false), Some(&d)), (true, String::new()));
     }
 }

@@ -35,6 +35,10 @@ fn row(id: u64, author: &str, body: &str) -> MessageRow {
         own: author == "me",
         avatar: format!("avatar:{author}"),
         thumb: None,
+        grouped: false,
+        day: String::new(),
+        clock: "15:37".into(),
+        system: false,
     }
 }
 
@@ -176,6 +180,11 @@ fn main() {
             rows.push(row(100 + i, "erin", &format!("filler message number {i}")));
         }
         rows.push(row(999, "zed", "THE LAST MESSAGE"));
+    }
+    // What the app's view does: a day separator on the first row, consecutive rows by one author grouped.
+    rows[0].day = "Today".into();
+    for i in 1..rows.len() {
+        rows[i].grouped = rows[i].author == rows[i - 1].author && rows[i].reply.is_empty();
     }
     apply(&w, Update::Messages(MsgOp::Reset(rows)));
     apply(&w, Update::Typing("alice is typing…".into()));

@@ -877,7 +877,7 @@ impl Session {
         for d in diffs {
             match d {
                 Diff::Messages(m) => {
-                    if let Some(op) = view::message_op(&self.store, m) {
+                    for op in view::message_ops(&self.store, m) {
                         self.emit(ui::Update::Messages(op));
                     }
                 }

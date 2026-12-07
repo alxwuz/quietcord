@@ -87,6 +87,8 @@ export struct MessageItem {
     extras: string, embeds: [EmbedItem], reactions: [ReactionItem], state: int, edited: bool, own: bool,
     avatar: image, avatar-url: string,
     thumb: image, thumb-url: string, thumb-open: string, thumb-w: length, thumb-h: length,
+    // grouped: continues the previous message's author group (no avatar/name); day: separator label or ""
+    grouped: bool, day: string, clock: string, system: bool,
 }
 
 component Badge inherits Rectangle {
@@ -255,7 +257,8 @@ component MessageRowView inherits TouchArea {
     // url and the size it is shown at, in physical pixels
     callback need-image(string, int, int);
     function want() {
-        if item.avatar-url != "" && item.avatar.width == 0 { root.need-image(item.avatar-url, round(36px / 1phx), round(36px / 1phx)); }
+        // compact (grouped) rows show no avatar, so they do not fetch one
+        if !item.grouped && item.avatar-url != "" && item.avatar.width == 0 { root.need-image(item.avatar-url, round(40px / 1phx), round(40px / 1phx)); }
         if item.thumb-url != "" && item.thumb.width == 0 { root.need-image(item.thumb-url, round(item.thumb-w / 1phx), round(item.thumb-h / 1phx)); }
     }
     init => { want(); }
@@ -263,34 +266,52 @@ component MessageRowView inherits TouchArea {
     private property <bool> hovered: root.has-hover;
     accessible-role: list-item;
     accessible-label: item.author + ", " + item.time + (item.state == 1 ? ", sending" : item.state == 2 ? ", failed to send" : "");
-    Rectangle { background: root.hovered ? #2e3035 : transparent; }
+    VerticalLayout {
+    // day separator: a thin rule with the date in the middle
+    if item.day != "": HorizontalLayout {
+        height: 32px; padding-left: 16px; padding-right: 16px; spacing: 8px;
+        VerticalLayout { alignment: center; horizontal-stretch: 1; Rectangle { height: 1px; background: #3f4147; } }
+        Text { text: item.day; color: Theme.muted; font-size: 12px; font-weight: 600; vertical-alignment: center; }
+        VerticalLayout { alignment: center; horizontal-stretch: 1; Rectangle { height: 1px; background: #3f4147; } }
+    }
+    Rectangle {
+    background: root.hovered ? #2e3035 : transparent;
     HorizontalLayout {
-      padding-left: 16px; padding-right: 16px; padding-top: 6px; padding-bottom: 6px; spacing: 12px;
+      // a group's first message opens with space, avatar and name; follow-ups are compact
+      padding-left: 16px; padding-right: 48px; padding-top: item.grouped ? 1px : 10px; padding-bottom: 1px; spacing: 16px;
       opacity: item.state == 1 ? 0.6 : 1.0;
-      VerticalLayout { alignment: start; padding-top: 2px; Avatar {
-          source: item.avatar;
-          accessible-role: button; accessible-label: "Profile of " + item.author;
-          accessible-action-default => { root.profile(); }
-          TouchArea { mouse-cursor: pointer; clicked => { root.profile(); } }
-      } }
+      VerticalLayout {
+          alignment: start; width: 40px;
+          if !item.grouped: Avatar {
+              width: 40px;
+              source: item.avatar;
+              accessible-role: button; accessible-label: "Profile of " + item.author;
+              accessible-action-default => { root.profile(); }
+              TouchArea { mouse-cursor: pointer; clicked => { root.profile(); } }
+          }
+          if item.grouped: Text {
+              height: 22px; text: root.hovered ? item.clock : "";
+              color: Theme.muted; font-size: 10px; horizontal-alignment: right; vertical-alignment: center;
+          }
+      }
       VerticalLayout {
         spacing: 2px;
-        if item.reply != "": HorizontalLayout {
+        if !item.grouped && item.reply != "": HorizontalLayout {
             spacing: 4px;
             VerticalLayout { alignment: center; Icon { commands: Icons.reply; width: 12px; height: 12px; fill: Theme.muted; } }
             Text { text: item.reply; color: Theme.muted; font-size: 12px; overflow: elide; }
         }
-        HorizontalLayout {
+        if !item.grouped: HorizontalLayout {
             spacing: 8px;
             alignment: start;
             Text {
-                text: item.author; color: an.has-hover ? Theme.link : Theme.bright; font-size: 15px; font-weight: 700;
+                text: item.author; color: an.has-hover ? Theme.link : Theme.bright; font-size: 15px; font-weight: 600;
                 accessible-role: button; accessible-label: "Profile of " + item.author;
                 accessible-action-default => { root.profile(); }
                 an := TouchArea { mouse-cursor: pointer; clicked => { root.profile(); } }
             }
-            Text { text: item.time; color: Theme.muted; font-size: 11px; vertical-alignment: bottom; }
-            if item.edited: Text { text: "(edited)"; color: Theme.muted; font-size: 11px; vertical-alignment: bottom; }
+            VerticalLayout { alignment: center; Text { text: item.time; color: Theme.muted; font-size: 11px; } }
+            if item.edited: VerticalLayout { alignment: center; Text { text: "(edited)"; color: Theme.muted; font-size: 11px; } }
         }
         StyledText {
             text: item.body;
@@ -331,16 +352,20 @@ component MessageRowView inherits TouchArea {
         }
       }
     }
+    }
+    }
     bar := Rectangle {
         visible: root.hovered && root.item.state == 0;
-        x: parent.width - self.width - 8px;
-        y: -4px;
-        width: root.item.own ? 4 * 28px + 8px : 2 * 28px + 8px;
+        x: parent.width - self.width - 16px;
+        // floats over the message's top edge (below the day separator, if any)
+        y: (root.item.day != "" ? 32px : 0px) - 8px;
+        width: ((root.item.system ? 0 : 1) + 1 + (root.item.own ? 2 : 0)) * 28px + 8px;
         height: 28px;
-        Rectangle { background: Theme.side; border-radius: 6px; }
+        Rectangle { background: Theme.side; border-radius: 6px; border-width: 1px; border-color: #1e1f22; }
         HorizontalLayout {
             padding: 2px; padding-left: 4px;
-            Action { label: "Reply"; icon: Icons.reply; clicked => { root.reply(); } }
+            // Discord refuses replies to system messages (found live)
+            if !root.item.system: Action { label: "Reply"; icon: Icons.reply; clicked => { root.reply(); } }
             Action { label: "Add reaction"; glyph: "👍"; clicked => { root.react(); } }
             if root.item.own: Action { label: "Edit message"; icon: Icons.edit; clicked => { root.edit(); } }
             if root.item.own: Action { label: "Delete message"; icon: Icons.delete; clicked => { root.delete(); } }

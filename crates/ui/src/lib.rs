@@ -145,6 +145,14 @@ pub struct MessageRow {
     /// Image URL of the author's picture, or empty.
     pub avatar: String,
     pub thumb: Option<Thumb>,
+    /// Continues the previous message's group: no avatar or name, time on hover.
+    pub grouped: bool,
+    /// Day-separator label above this row ("Today", "7 December 2026"), or empty.
+    pub day: String,
+    /// "15:37" for the compact rows' hover time.
+    pub clock: String,
+    /// A system message (no reply, no edit).
+    pub system: bool,
 }
 
 /// The text of one embed (its image, if any, is the row's `thumb`). Markdown fields are already
@@ -622,6 +630,10 @@ fn item(r: &MessageRow) -> MessageItem {
             .into(),
         thumb_w: r.thumb.as_ref().map_or(0.0, |t| t.width as f32),
         thumb_h: r.thumb.as_ref().map_or(0.0, |t| t.height as f32),
+        grouped: r.grouped,
+        day: r.day.as_str().into(),
+        clock: r.clock.as_str().into(),
+        system: r.system,
     }
 }
 

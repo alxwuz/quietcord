@@ -13,6 +13,55 @@ pub fn short(iso: &str) -> String {
     }
 }
 
+/// Local "15:37", whatever the day (compact rows, hover times).
+pub fn time(iso: &str) -> String {
+    parse(iso)
+        .map(local)
+        .map(|t| format!("{:02}:{:02}", t.3, t.4))
+        .unwrap_or_default()
+}
+
+const MONTHS: [&str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+    "November", "December",
+];
+
+/// Day-separator label: "Today", "Yesterday", else "7 December 2026".
+pub fn day_label(iso: &str) -> String {
+    let Some(t) = parse(iso).map(local) else {
+        return String::new();
+    };
+    let now = local_now();
+    let (dt, dn) = (days(t.0, t.1, t.2), days(now.0, now.1, now.2));
+    match dn - dt {
+        0 => "Today".into(),
+        1 => "Yesterday".into(),
+        _ => format!("{} {} {}", t.2, MONTHS[usize::from(t.1.clamp(1, 12)) - 1], t.0),
+    }
+}
+
+/// Local calendar day number (for "same day?").
+pub fn day(iso: &str) -> Option<i64> {
+    parse(iso).map(local).map(|t| days(t.0, t.1, t.2))
+}
+
+/// Minutes since an epoch, local time (for "within N minutes?").
+pub fn minutes(iso: &str) -> Option<i64> {
+    parse(iso)
+        .map(local)
+        .map(|t| days(t.0, t.1, t.2) * 1440 + i64::from(t.3) * 60 + i64::from(t.4))
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's days-from-civil).
+fn days(y: u16, m: u16, d: u16) -> i64 {
+    let (y, m, d) = (i64::from(y) - i64::from(m <= 2), i64::from(m), i64::from(d));
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
 type Stamp = (u16, u16, u16, u16, u16); // year, month, day, hour, minute
 
 fn parse(iso: &str) -> Option<Stamp> {
@@ -101,6 +150,18 @@ mod tests {
         );
         assert_eq!(parse(""), None);
         assert_eq!(parse("garbage-garbage"), None);
+    }
+
+    #[test]
+    fn days_and_minutes() {
+        assert_eq!(days(1970, 1, 1), 0);
+        assert_eq!(days(2000, 3, 1) - days(2000, 2, 28), 2, "leap day");
+        assert_eq!(days(2027, 1, 1) - days(2026, 12, 31), 1, "across a year");
+        let a = minutes("2026-12-04T23:58:00+00:00").unwrap();
+        let b = minutes("2026-12-05T00:03:00+00:00").unwrap();
+        assert_eq!(b - a, 5, "across midnight");
+        assert!(day_label("2001-02-03T04:05:06+00:00").ends_with("2001"));
+        assert_eq!(time("nope"), "");
     }
 
     #[test]

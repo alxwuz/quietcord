@@ -158,6 +158,13 @@ New crate `media`.
 - Local config file next to the token in `%APPDATA%\quietcord`.
 - Decide here whether search/offline history justifies the SQLite `cache` crate.
 
+## Order from here (owner, 2026-12-07)
+
+Camera is low priority; screen sharing matters. So: **UI overhaul (9b) now**, then **M7 screen sharing**, which
+builds the video pipeline M6 planned (hardware H.264 encode/decode, display tiles; the M6 RTP and signalling work
+is done) with screen capture as its source, then camera (M6's remaining part: mostly a different capture source),
+then M8, M9.
+
 ## 9b. UI overhaul (owner request, 2026-12-07: "make the UI much better")
 
 A visual-quality pass over everything built so far, measured like any milestone (idle must not regress:
