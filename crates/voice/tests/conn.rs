@@ -67,6 +67,7 @@ async fn identify_dave_frames_heartbeat_resume_and_kick() {
         user_id: 300,
         session_id: "sess".into(),
         token: "tok".into(),
+        stream: false,
     };
     let (etx, mut erx) = mpsc::channel(16);
     let (ctx, crx) = mpsc::unbounded_channel();
@@ -126,6 +127,7 @@ async fn dave_required_is_fatal() {
         user_id: 3,
         session_id: "s".into(),
         token: "t".into(),
+        stream: false,
     };
     let (etx, _erx) = mpsc::channel(16);
     let (_ctx, crx) = mpsc::unbounded_channel();

@@ -139,6 +139,8 @@ pub struct Seat {
     pub avatar: Option<model::message::Author>,
     pub muted: bool,
     pub deafened: bool,
+    /// Live with Go Live.
+    pub streaming: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -477,6 +479,7 @@ impl Store {
             avatar: user.or_else(|| old.and_then(|o| o.avatar)),
             muted: v.self_mute,
             deafened: v.self_deaf,
+            streaming: v.self_stream,
         });
     }
 
@@ -494,6 +497,11 @@ impl Store {
 
     pub fn clear_speaking(&mut self) {
         self.speaking.clear();
+    }
+
+    /// Live with Go Live, per their voice state.
+    pub fn is_streaming(&self, user: u64) -> bool {
+        self.seats.get(&user).is_some_and(|s| s.streaming)
     }
 
     pub fn is_speaking(&self, user: u64) -> bool {

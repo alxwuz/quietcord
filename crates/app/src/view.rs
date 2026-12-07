@@ -159,7 +159,7 @@ pub fn channel_rows(s: &Store, guild: Option<u64>) -> (String, Vec<ChannelRow>) 
             if kind == ui::ChannelKind::Voice {
                 for (user, seat) in s.seats_in(c.id) {
                     rows.push(ChannelRow {
-                        id: None,
+                        id: Some(user), // a click watches their stream if they are live
                         title: seat.name.clone().unwrap_or_else(|| s.user_name(user)),
                         kind: ui::ChannelKind::VoiceMember,
                         unread: false,
@@ -171,6 +171,7 @@ pub fn channel_rows(s: &Store, guild: Option<u64>) -> (String, Vec<ChannelRow>) 
                             muted: seat.muted,
                             deafened: seat.deafened,
                             speaking: s.is_speaking(user),
+                            streaming: seat.streaming,
                         }),
                     });
                 }

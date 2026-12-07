@@ -49,6 +49,9 @@ pub enum Done {
     Voice { call: u64, event: CallEvent },
     /// Call number `call` ended.
     VoiceEnded { call: u64, end: voice::conn::End },
+    /// Something happened on stream connection number `call`.
+    Stream { call: u64, event: CallEvent },
+    StreamEnded { call: u64, end: voice::conn::End },
 }
 
 /// Joining voice takes two main-gateway events; the call runs once both are in.
@@ -73,7 +76,38 @@ enum Voice {
         /// Who is talking right now.
         speaking: std::collections::BTreeSet<u64>,
         encrypted: bool,
+        /// Our voice session id: stream connections identify with it too.
+        session_id: String,
     },
+}
+
+/// Go Live: watching someone's stream, or our own. Like voice, two main-gateway events
+/// (STREAM_CREATE, STREAM_SERVER_UPDATE) must arrive before the stream connection starts.
+enum Stream {
+    Idle,
+    Pending {
+        key: String,
+        own: bool,
+        rtc_server_id: Option<u64>,
+        /// (token, endpoint)
+        server: Option<(String, String)>,
+    },
+    Live {
+        key: String,
+        own: bool,
+        call: u64,
+        /// Dropping this ends the stream connection.
+        _cmds: mpsc::Sender<call::Cmd>,
+    },
+}
+
+impl Stream {
+    fn key(&self) -> Option<&str> {
+        match self {
+            Stream::Idle => None,
+            Stream::Pending { key, .. } | Stream::Live { key, .. } => Some(key),
+        }
+    }
 }
 
 /// Rows of the member list to subscribe to when row `first` is at the top of the view: the first
@@ -114,6 +148,7 @@ pub struct Session {
     /// Whether the open channel allows sending (no typing notices otherwise).
     can_send: bool,
     voice: Voice,
+    stream: Stream,
     /// Numbers calls, so a late event from an ended call is not mistaken for the current one.
     calls: u64,
     /// Self mute / deafen, kept across calls and told to Discord in op 4.
@@ -179,6 +214,7 @@ impl Session {
             shown: std::cell::RefCell::new(None),
             can_send: true,
             voice: Voice::Idle,
+            stream: Stream::Idle,
             calls: 0,
             muted: false,
             deafened: false,
@@ -212,6 +248,7 @@ impl Session {
     }
 
     fn leave_voice(&mut self) {
+        self.stop_stream();
         let guild = match &self.voice {
             Voice::Idle => return,
             Voice::Joining { guild, .. } | Voice::InCall { guild, .. } => *guild,
@@ -342,6 +379,7 @@ impl Session {
             return;
         };
         let (guild, channel) = (*guild, *channel);
+        let voice_session = session_id.clone();
         let join = voice::proto::Join {
             endpoint: endpoint.clone(),
             server_id: guild.unwrap_or(channel),
@@ -349,6 +387,7 @@ impl Session {
             user_id: self.store.me,
             session_id: session_id.clone(),
             token: token.clone(),
+            stream: false,
         };
         self.calls += 1;
         let n = self.calls;
@@ -397,6 +436,7 @@ impl Session {
             audio,
             speaking: Default::default(),
             encrypted: false,
+            session_id: voice_session,
         };
         self.voice_panel("Connecting…", false);
     }
@@ -451,6 +491,172 @@ impl Session {
             voice::conn::End::Gone(c) | voice::conn::End::Fatal(c) => format!("Voice disconnected ({c})."),
         };
         self.emit(ui::Update::Notice(why));
+    }
+
+    /// The voice call we are in: (guild, channel, voice session id), if connected.
+    fn in_call(&self) -> Option<(Option<u64>, u64, String)> {
+        match &self.voice {
+            Voice::InCall { guild, channel, session_id, .. } => Some((*guild, *channel, session_id.clone())),
+            _ => None,
+        }
+    }
+
+    /// Clicking a person under a voice channel: watch their stream if they are live.
+    fn watch_stream(&mut self, user: u64) {
+        if user == self.store.me || !self.store.is_streaming(user) {
+            return;
+        }
+        let Some((guild, channel, _)) = self.in_call() else {
+            self.emit(ui::Update::Notice("Join the voice channel to watch a stream.".into()));
+            return;
+        };
+        let key = model::voice::stream::key(guild, channel, user);
+        if self.stream.key() == Some(key.as_str()) {
+            return;
+        }
+        self.stop_stream();
+        let _ = self.gw.send(model::voice::stream::watch(&key));
+        self.stream = Stream::Pending { key, own: false, rtc_server_id: None, server: None };
+        self.stream_panel();
+    }
+
+    /// The Go Live button: start our stream in the call we are in, or stop it.
+    fn toggle_go_live(&mut self) {
+        if matches!(&self.stream, Stream::Pending { own: true, .. } | Stream::Live { own: true, .. }) {
+            self.stop_stream();
+            return;
+        }
+        let Some((guild, channel, _)) = self.in_call() else { return };
+        self.stop_stream();
+        let key = model::voice::stream::key(guild, channel, self.store.me);
+        let _ = self.gw.send(model::voice::stream::create(guild, channel));
+        let _ = self.gw.send(model::voice::stream::set_paused(&key, false));
+        self.stream = Stream::Pending { key, own: true, rtc_server_id: None, server: None };
+        self.stream_panel();
+    }
+
+    fn stop_stream(&mut self) {
+        let Some(key) = self.stream.key().map(str::to_owned) else { return };
+        let _ = self.gw.send(model::voice::stream::delete(&key));
+        self.stream = Stream::Idle; // drops the command sender: the stream connection ends
+        self.stream_panel();
+    }
+
+    /// The stream line in the voice panel.
+    fn stream_panel(&self) {
+        let text = match &self.stream {
+            Stream::Idle => String::new(),
+            Stream::Pending { own: true, .. } => "Starting your stream…".into(),
+            Stream::Live { own: true, .. } => "LIVE: you are streaming".into(),
+            Stream::Pending { key, .. } | Stream::Live { key, .. } => {
+                let who = model::voice::stream::key_user(key).map(|u| self.store.user_name(u)).unwrap_or_default();
+                format!("Watching {who}")
+            }
+        };
+        self.emit(ui::Update::StreamStatus(text));
+    }
+
+    fn on_stream_dispatch(&mut self, t: &str, d: &str) {
+        use model::voice::stream;
+        match t {
+            "STREAM_CREATE" => {
+                let Ok(c) = serde_json::from_str::<stream::Create>(d) else { return };
+                if let Stream::Pending { key, rtc_server_id, .. } = &mut self.stream
+                    && *key == c.stream_key
+                {
+                    *rtc_server_id = Some(c.rtc_server_id);
+                }
+            }
+            "STREAM_SERVER_UPDATE" => {
+                let Ok(s) = serde_json::from_str::<stream::Server>(d) else { return };
+                if let (Stream::Pending { key, server, .. }, Some(endpoint)) = (&mut self.stream, s.endpoint)
+                    && *key == s.stream_key
+                {
+                    *server = Some((s.token, endpoint));
+                }
+            }
+            "STREAM_DELETE" => {
+                let Ok(x) = serde_json::from_str::<stream::Delete>(d) else { return };
+                if self.stream.key() == Some(x.stream_key.as_str()) {
+                    self.stream = Stream::Idle;
+                    self.stream_panel();
+                    if let Some(r) = x.reason.filter(|r| r != "user_requested") {
+                        self.emit(ui::Update::Notice(format!("Stream ended ({r}).")));
+                    }
+                }
+                return;
+            }
+            _ => return,
+        }
+        self.start_stream();
+    }
+
+    /// Both stream events are in: open the stream connection (same protocol as voice).
+    fn start_stream(&mut self) {
+        let Stream::Pending { key, own, rtc_server_id: Some(rtc), server: Some((token, endpoint)) } = &self.stream else {
+            return;
+        };
+        let Some((_, _, session_id)) = self.in_call() else { return };
+        let (key, own, rtc) = (key.clone(), *own, *rtc);
+        let join = voice::proto::Join {
+            endpoint: endpoint.clone(),
+            server_id: rtc,
+            // DAVE group of a stream: rtc_server_id - 1 *(community: open-source Go Live client)*.
+            channel_id: rtc.saturating_sub(1),
+            user_id: self.store.me,
+            session_id,
+            token: token.clone(),
+            stream: true,
+        };
+        self.calls += 1;
+        let n = self.calls;
+        let cfg = call::Config { url: join.url(), join, connector: self.voice_connector.clone() };
+        let (etx, mut erx) = mpsc::channel(256);
+        let (ctx, crx) = mpsc::channel(64);
+        // A stream's sound plays through the call's speakers.
+        let player = match &self.voice {
+            Voice::InCall { audio: Some(a), .. } => Some(a.player()),
+            _ => None,
+        };
+        let task = tokio::spawn(call::run(cfg, etx, crx));
+        let (done, done2) = (self.done.clone(), self.done.clone());
+        tokio::spawn(async move {
+            while let Some(event) = erx.recv().await {
+                if let CallEvent::Audio { user_id, sequence, opus } = event {
+                    if let Some(p) = &player {
+                        let _ = p.try_send(voice::audio::Frame { user: user_id, sequence, opus });
+                    }
+                    continue;
+                }
+                if done2.send(Done::Stream { call: n, event }).is_err() {
+                    return;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            let end = task.await.unwrap_or(voice::conn::End::Left);
+            let _ = done.send(Done::StreamEnded { call: n, end });
+        });
+        self.stream = Stream::Live { key, own, call: n, _cmds: ctx };
+        self.stream_panel();
+    }
+
+    fn on_stream_event(&mut self, n: u64, _event: CallEvent) {
+        if !matches!(self.stream, Stream::Live { call, .. } if call == n) {
+            return;
+        }
+        // Video frames are not decoded yet (M7 in progress): the trace shows what arrives.
+    }
+
+    fn on_stream_ended(&mut self, n: u64, end: voice::conn::End) {
+        if !matches!(self.stream, Stream::Live { call, .. } if call == n) {
+            return;
+        }
+        self.stream = Stream::Idle;
+        self.stream_panel();
+        if !matches!(end, voice::conn::End::Left) {
+            self.emit(ui::Update::Notice("Stream disconnected.".into()));
+        }
     }
 
     /// Push the server rail and channel list to the UI: only the parts that differ from what was
@@ -766,6 +972,9 @@ impl Session {
                 self.call_button();
             }
             ui::Intent::Call => self.call_open_dm(),
+            ui::Intent::VoiceMember(user) => self.watch_stream(user),
+            ui::Intent::ToggleGoLive => self.toggle_go_live(),
+            ui::Intent::StopStream => self.stop_stream(),
             // Unmuting while deafened undeafens too (official client behaviour).
             ui::Intent::ToggleMute if self.deafened => self.set_mute_deaf(false, false),
             ui::Intent::ToggleMute => self.set_mute_deaf(!self.muted, false),
@@ -821,6 +1030,8 @@ impl Session {
             Done::Failed(e) => self.emit(ui::Update::Notice(e)),
             Done::Voice { call, event } => self.on_call_event(call, event),
             Done::VoiceEnded { call, end } => self.on_call_ended(call, end),
+            Done::Stream { call, event } => self.on_stream_event(call, event),
+            Done::StreamEnded { call, end } => self.on_stream_ended(call, end),
             Done::Profile { user, about } => {
                 // Only if that popup is still the one open.
                 if self.profile == Some(user)
@@ -852,6 +1063,9 @@ impl Session {
 
     /// Handle a gateway dispatch; returns the store's diffs (the console mode prints them).
     pub fn on_dispatch(&mut self, t: &str, d: &str) -> Vec<Diff> {
+        if t.starts_with("STREAM_") {
+            self.on_stream_dispatch(t, d);
+        }
         if t == "VOICE_STATE_UPDATE" || t == "VOICE_SERVER_UPDATE" {
             self.on_voice_dispatch(t, d);
         }
@@ -1088,6 +1302,67 @@ mod tests {
         s.on_dispatch("VOICE_STATE_UPDATE", r#"{"user_id":"1","guild_id":"100","channel_id":null,"session_id":"sess"}"#);
         assert!(matches!(s.voice, Voice::Idle));
         assert_eq!(panel(&updates.lock().unwrap()), Some(None));
+    }
+
+    /// Go Live: watching (op 20) and going live (op 18 + 22), each waiting for STREAM_CREATE and
+    /// STREAM_SERVER_UPDATE before the stream connection starts; STREAM_DELETE / op 19 end it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn go_live_watch_and_stream_flows() {
+        let (base, _log) = stub();
+        let tls = crate::tls().unwrap();
+        let rest = Rest::new(&base, (*tls).clone(), Some("t".into())).unwrap();
+        let (gw, mut gw_rx) = mpsc::unbounded_channel();
+        let (mut s, _done) = Session::new(rest, gw, None);
+        s.on_ready(ready());
+        let mut sent = || {
+            let mut v = vec![];
+            while let Ok(m) = gw_rx.try_recv() {
+                v.push(serde_json::from_str::<serde_json::Value>(&m).unwrap());
+            }
+            v
+        };
+        // In the call (voice channel 11 of guild 100), with user 7 live there.
+        s.on_intent(ui::Intent::JoinVoice(11));
+        s.on_dispatch("VOICE_STATE_UPDATE", r#"{"user_id":"1","guild_id":"100","channel_id":"11","session_id":"sess"}"#);
+        s.on_dispatch("VOICE_SERVER_UPDATE", r#"{"token":"tok","guild_id":"100","endpoint":"127.0.0.1:9"}"#);
+        s.on_dispatch("VOICE_STATE_UPDATE", r#"{"user_id":"7","guild_id":"100","channel_id":"11","session_id":"x","self_stream":true}"#);
+        sent();
+
+        // Watch user 7.
+        s.on_intent(ui::Intent::VoiceMember(7));
+        let out = sent();
+        assert_eq!((out[0]["op"].as_u64(), out[0]["d"]["stream_key"].as_str()), (Some(20), Some("guild:100:11:7")));
+        s.on_dispatch("STREAM_CREATE", r#"{"stream_key":"guild:100:11:7","rtc_server_id":"500","paused":false}"#);
+        assert!(matches!(s.stream, Stream::Pending { rtc_server_id: Some(500), .. }));
+        s.on_dispatch("STREAM_SERVER_UPDATE", r#"{"stream_key":"guild:100:11:7","endpoint":"127.0.0.1:9","token":"st"}"#);
+        assert!(matches!(&s.stream, Stream::Live { own: false, key, .. } if key == "guild:100:11:7"));
+        // A different stream's events change nothing; its own delete ends it.
+        s.on_dispatch("STREAM_DELETE", r#"{"stream_key":"guild:100:11:8","reason":"user_requested"}"#);
+        assert!(matches!(s.stream, Stream::Live { .. }));
+        s.on_dispatch("STREAM_DELETE", r#"{"stream_key":"guild:100:11:7","reason":"user_requested"}"#);
+        assert!(matches!(s.stream, Stream::Idle));
+
+        // Someone not live: nothing happens.
+        s.on_intent(ui::Intent::VoiceMember(9));
+        assert!(sent().is_empty());
+
+        // Go live ourselves, then stop.
+        s.on_intent(ui::Intent::ToggleGoLive);
+        let out = sent();
+        assert_eq!((out[0]["op"].as_u64(), out[0]["d"]["type"].as_str()), (Some(18), Some("guild")));
+        assert_eq!((out[1]["op"].as_u64(), out[1]["d"]["stream_key"].as_str(), out[1]["d"]["paused"].as_bool()), (Some(22), Some("guild:100:11:1"), Some(false)));
+        s.on_dispatch("STREAM_CREATE", r#"{"stream_key":"guild:100:11:1","rtc_server_id":"600"}"#);
+        s.on_dispatch("STREAM_SERVER_UPDATE", r#"{"stream_key":"guild:100:11:1","endpoint":"127.0.0.1:9","token":"st2"}"#);
+        assert!(matches!(s.stream, Stream::Live { own: true, .. }));
+        s.on_intent(ui::Intent::ToggleGoLive);
+        let out = sent();
+        assert_eq!((out[0]["op"].as_u64(), out[0]["d"]["stream_key"].as_str()), (Some(19), Some("guild:100:11:1")));
+        assert!(matches!(s.stream, Stream::Idle));
+
+        // Leaving voice ends any stream.
+        s.on_intent(ui::Intent::VoiceMember(7));
+        s.on_intent(ui::Intent::LeaveVoice);
+        assert!(matches!(s.stream, Stream::Idle));
     }
 
     /// Measured live: most sidebar refreshes changed nothing visible, and each sent three updates

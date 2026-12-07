@@ -21,7 +21,7 @@ export struct GuildItem { name: string, initial: string, unread: bool, mentions:
 // status: -1 none, 0 offline, 1 online, 2 idle, 3 do not disturb
 // call (DMs): 0 none, 1 a call is going on, 2 it is ringing you
 // kind 4: a person in the voice channel above (avatar, mute/deaf icons, green ring while speaking)
-export struct ChannelItem { title: string, kind: int, unread: bool, mentions: int, selected: bool, status: int, call: int, avatar: image, avatar-url: string, muted: bool, deafened: bool, speaking: bool }
+export struct ChannelItem { title: string, kind: int, unread: bool, mentions: int, selected: bool, status: int, call: int, avatar: image, avatar-url: string, muted: bool, deafened: bool, speaking: bool, streaming: bool }
 // known: false = a row Discord has not sent (outside the subscribed ranges)
 export struct MemberItem { header: bool, known: bool, name: string, sub: string, status: int, has-color: bool, color: color, avatar: image, avatar-url: string }
 export struct ProfileItem { name: string, username: string, status: int, activity: string, roles: string, about: string, avatar: image, avatar-url: string }
@@ -75,6 +75,7 @@ global Icons {
     out property <string> add-circle: "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm5 11h-4v4h-2v-4H7v-2h4V7h2v4h4v2z";
     out property <string> chat: "M20 2H4c-1.1 0-1.99.9-1.99 2L2 22l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z";
     out property <string> phone:"M6.62 10.79c1.44 2.83 3.76 5.14 6.59 6.59l2.2-2.2c.27-.27.67-.36 1.02-.24 1.12.37 2.33.57 3.57.57.55 0 1 .45 1 1V20c0 .55-.45 1-1 1-9.39 0-17-7.61-17-17 0-.55.45-1 1-1h3.5c.55 0 1 .45 1 1 0 1.25.2 2.45.57 3.57.11.35.03.74-.25 1.02l-2.2 2.2z";
+    out property <string> screen: "M20 18c1.1 0 1.99-.9 1.99-2L22 6c0-1.11-.9-2-2-2H4c-1.11 0-2 .89-2 2v10c0 1.1.89 2 2 2H0v2h24v-2h-4zM4 6h16v10H4V6z";
     out property <string> lock:"M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z";
 }
 
@@ -153,7 +154,7 @@ component ChannelButton inherits Rectangle {
     background: item.selected ? #404249 : ta.has-hover && item.kind != 0 ? #35373c : transparent;
     border-radius: 4px;
     accessible-role: button; // must be constant; headers are announced by label
-    accessible-label: (item.kind == 0 ? "Category " : "") + item.title + (item.status >= 0 ? ", " + Names.status(item.status) : "") + (item.call == 2 ? ", calling you" : item.call == 1 ? ", call in progress" : "") + (item.kind == 4 ? (item.speaking ? ", speaking" : "") + (item.deafened ? ", deafened" : item.muted ? ", muted" : "") : "") + (item.mentions > 0 ? ", " + item.mentions + " mentions" : item.unread ? ", unread" : "");
+    accessible-label: (item.kind == 0 ? "Category " : "") + item.title + (item.status >= 0 ? ", " + Names.status(item.status) : "") + (item.call == 2 ? ", calling you" : item.call == 1 ? ", call in progress" : "") + (item.kind == 4 ? (item.streaming ? ", live, click to watch" : "") + (item.speaking ? ", speaking" : "") + (item.deafened ? ", deafened" : item.muted ? ", muted" : "") : "") + (item.mentions > 0 ? ", " + item.mentions + " mentions" : item.unread ? ", unread" : "");
     HorizontalLayout {
         padding-left: item.kind == 0 ? 6px : item.kind == 4 ? 32px : 8px;
         padding-right: 8px;
@@ -184,6 +185,14 @@ component ChannelButton inherits Rectangle {
             letter-spacing: item.kind == 0 ? 0.3px : 0px;
             vertical-alignment: item.kind == 0 ? bottom : center;
             overflow: elide;
+        }
+        // Go Live: a red LIVE badge (click the row to watch)
+        if item.kind == 4 && item.streaming: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: live-text.preferred-width + 10px; height: 16px; border-radius: 4px; background: #da373c;
+                live-text := Text { text: "LIVE"; color: Theme.bright; font-size: 10px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+            }
         }
         if item.kind == 4 && (item.muted || item.deafened): VerticalLayout {
             alignment: center;
@@ -484,6 +493,10 @@ export component MainWindow inherits Window {
     callback leave-voice;
     callback toggle-mute;
     callback toggle-deafen;
+    // Go Live: the panel's stream line ("Watching X", "LIVE: you are streaming") and its buttons
+    in property <string> stream-status;
+    callback toggle-go-live;
+    callback stop-stream;
     // open DM's call button: 0 hidden, 1 start a call, 2 join the running call
     in property <int> call-button;
     callback call-clicked;
@@ -582,7 +595,7 @@ export component MainWindow inherits Window {
                 }
                 // voice panel: status, end-to-end lock, channel, hang up
                 if root.in-voice: Rectangle {
-                    height: root.voice-speaking != "" ? 64px : 52px;
+                    height: 52px + (root.voice-speaking != "" ? 12px : 0px) + (root.stream-status != "" ? 14px : 0px);
                     background: #232428;
                     border-width: 0px;
                     accessible-role: groupbox;
@@ -604,6 +617,18 @@ export component MainWindow inherits Window {
                             }
                             Text { text: root.voice-title; color: Theme.muted; font-size: 11px; overflow: elide; }
                             if root.voice-speaking != "": Text { text: "🔊 " + root.voice-speaking; color: #23a55a; font-size: 11px; overflow: elide; }
+                            if root.stream-status != "": HorizontalLayout {
+                                spacing: 4px; alignment: start;
+                                Text { text: root.stream-status; color: #da373c; font-size: 11px; font-weight: 600; overflow: elide; vertical-alignment: center; }
+                                Rectangle {
+                                    width: 16px; height: 16px; border-radius: 3px;
+                                    background: sx.has-hover ? Theme.hover : transparent;
+                                    accessible-role: button; accessible-label: "Stop the stream";
+                                    accessible-action-default => { root.stop-stream(); }
+                                    Text { text: "✕"; color: Theme.muted; font-size: 10px; horizontal-alignment: center; vertical-alignment: center; }
+                                    sx := TouchArea { clicked => { root.stop-stream(); } }
+                                }
+                            }
                         }
                         VerticalLayout {
                             alignment: center;
@@ -625,6 +650,17 @@ export component MainWindow inherits Window {
                                 accessible-action-default => { root.toggle-deafen(); }
                                 Icon { commands: root.voice-deafened ? Icons.headset-off : Icons.headset; width: 20px; height: 20px; fill: root.voice-deafened ? Theme.danger : Theme.text; }
                                 dta := TouchArea { clicked => { root.toggle-deafen(); } }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 32px; height: 32px; border-radius: 4px;
+                                background: gl.has-hover ? Theme.hover : transparent;
+                                accessible-role: button; accessible-label: root.stream-status == "LIVE: you are streaming" ? "Stop streaming" : "Share your screen";
+                                accessible-action-default => { root.toggle-go-live(); }
+                                Icon { commands: Icons.screen; width: 20px; height: 20px; fill: root.stream-status == "LIVE: you are streaming" ? #da373c : Theme.text; }
+                                gl := TouchArea { clicked => { root.toggle-go-live(); } }
                             }
                         }
                         VerticalLayout {

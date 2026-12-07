@@ -39,6 +39,8 @@ pub const MAX_DAVE_VERSION: u16 = 1;
 pub const AES_MODE: &str = "aead_aes256_gcm_rtpsize";
 /// Speaking flags: microphone.
 pub const SPEAKING_MIC: u32 = 1;
+/// Speaking flags: soundshare (a stream's audio, no speaking indicator), used on stream connections.
+pub const SPEAKING_SOUNDSHARE: u32 = 2;
 /// RTP payload types we offer in Select Protocol (community docs' example values; 96 is reserved).
 pub const PT_OPUS: u8 = 120;
 pub const PT_H264: u8 = 103;
@@ -63,6 +65,9 @@ pub struct Join {
     pub session_id: String,
     /// From VOICE_SERVER_UPDATE.
     pub token: String,
+    /// A Go Live stream connection: Identify announces a "screen" stream and Speaking uses the
+    /// soundshare flag. `channel_id` is then the DAVE group id (`rtc_server_id - 1`) *(community)*.
+    pub stream: bool,
 }
 
 impl Join {
@@ -313,7 +318,7 @@ pub fn identify(j: &Join) -> String {
         "max_dave_protocol_version": MAX_DAVE_VERSION,
         // Ask Ready to assign video ssrcs (needed to send a camera) *(community)*.
         "video": true,
-        "streams": [{"type": "video", "rid": VIDEO_RID, "quality": 100}],
+        "streams": [{"type": if j.stream { "screen" } else { "video" }, "rid": VIDEO_RID, "quality": 100}],
     }})
     .to_string()
 }
@@ -407,6 +412,7 @@ mod tests {
             user_id: 300,
             session_id: "sess".into(),
             token: "tok".into(),
+            stream: false,
         }
     }
 

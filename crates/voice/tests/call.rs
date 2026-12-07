@@ -44,6 +44,7 @@ async fn transport_only_call_end_to_end() {
             user_id: 3,
             session_id: "s".into(),
             token: "t".into(),
+            stream: false,
         },
         url: format!("ws://{}", l.local_addr().unwrap()),
         connector: None,

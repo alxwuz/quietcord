@@ -79,6 +79,7 @@ pub async fn run(
     let (etx, mut erx) = mpsc::channel(64);
     let (otx, orx) = mpsc::unbounded_channel();
     let user_id = cfg.join.user_id;
+    let stream = cfg.join.stream;
     let mut dave = Dave::new(user_id, cfg.join.channel_id);
     let mut gw = tokio::spawn(conn::run(cfg.join, cfg.url, cfg.connector, etx, orx));
     let mut media: Option<Media> = None;
@@ -205,7 +206,8 @@ pub async fn run(
                     Cmd::Opus(frame) => {
                         if !md.talking {
                             md.talking = true;
-                            let _ = otx.send(Out::Text(proto::speaking(md.ssrc, proto::SPEAKING_MIC)));
+                            let flag = if stream { proto::SPEAKING_SOUNDSHARE } else { proto::SPEAKING_MIC };
+                            let _ = otx.send(Out::Text(proto::speaking(md.ssrc, flag)));
                         }
                         if let Some(enc) = dave.encrypt(&frame) {
                             send_frame(md, &enc, &mut out).await;

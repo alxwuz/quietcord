@@ -42,6 +42,8 @@ pub struct SeatRow {
     pub deafened: bool,
     /// Speaking in the call we are in.
     pub speaking: bool,
+    /// Live with Go Live (click to watch).
+    pub streaming: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,6 +272,8 @@ pub enum Update {
     Voice(Option<VoiceRow>),
     /// The call button in the open DM's header.
     CallButton(CallButton),
+    /// The voice panel's stream line ("Watching X", "LIVE: you are streaming"), empty for none.
+    StreamStatus(String),
     Status(String),
     /// A requested image as (width, height, RGBA bytes); `None` if it could not be loaded.
     Image {
@@ -313,6 +317,12 @@ pub enum Intent {
     Call,
     ToggleMute,
     ToggleDeafen,
+    /// A person under a voice channel was clicked (watch their stream if they are live).
+    VoiceMember(u64),
+    /// The Go Live button: start or stop our stream.
+    ToggleGoLive,
+    /// Stop watching (or our stream).
+    StopStream,
     /// "online", "idle", "dnd" or "invisible".
     SetStatus(String),
     /// A row on screen shows this image; `width`×`height` physical pixels. Asked once per URL.
@@ -569,8 +579,8 @@ struct Meta {
 struct Ids {
     guilds: Vec<u64>,
     channels: Vec<Option<u64>>,
-    /// Same rows as `channels`: true for voice channels (a click joins voice).
-    voice_rows: Vec<bool>,
+    /// Same rows as `channels`: what each row is (voice channels join, voice members watch).
+    kinds: Vec<ChannelKind>,
     selected_guild: Option<u64>,
     metas: Vec<Meta>,
     reply_to: Option<u64>,
@@ -862,12 +872,13 @@ fn apply(w: &MainWindow, u: Update) {
                     muted: c.seat.as_ref().is_some_and(|s| s.muted),
                     deafened: c.seat.as_ref().is_some_and(|s| s.deafened),
                     speaking: c.seat.as_ref().is_some_and(|s| s.speaking),
+                    streaming: c.seat.as_ref().is_some_and(|s| s.streaming),
                 })
                 .collect();
             IDS.with(|i| {
                 let mut i = i.borrow_mut();
                 i.channels = rows.iter().map(|c| c.id).collect();
-                i.voice_rows = rows.iter().map(|c| c.kind == ChannelKind::Voice).collect();
+                i.kinds = rows.iter().map(|c| c.kind).collect();
             });
             w.set_side_title(title.into());
             if let Some(m) = sync(&w.get_channels(), items) {
@@ -881,6 +892,7 @@ fn apply(w: &MainWindow, u: Update) {
         }
         Update::Batch(list) => list.into_iter().for_each(|u| apply(w, u)),
         Update::CanSend(b) => w.set_can_send(b),
+        Update::StreamStatus(s) => w.set_stream_status(s.into()),
         Update::CallButton(b) => w.set_call_button(match b {
             CallButton::Hidden => 0,
             CallButton::Start => 1,
@@ -1021,14 +1033,22 @@ fn wire(w: &MainWindow, on_intent: Rc<dyn Fn(Intent)>) {
         let hit = IDS.with(|s| {
             let s = s.borrow();
             let i = usize::try_from(i).ok()?;
-            Some((s.channels.get(i).copied().flatten()?, s.voice_rows.get(i) == Some(&true)))
+            Some((s.channels.get(i).copied().flatten()?, s.kinds.get(i).copied()?))
         });
-        if let Some((id, voice)) = hit {
-            if voice {
-                f(Intent::JoinVoice(id));
-                return;
+        if let Some((id, kind)) = hit {
+            match kind {
+                ChannelKind::Voice => return f(Intent::JoinVoice(id)),
+                ChannelKind::VoiceMember => return f(Intent::VoiceMember(id)),
+                _ => {}
             }
             f(Intent::SelectChannel(id));
+
+
+
+
+
+
+
             // Only on a user's click: a focused text input arms the platform's caret-blink timer.
             if let Some(w) = wk.upgrade() {
                 w.invoke_focus_composer();
@@ -1233,6 +1253,10 @@ fn wire(w: &MainWindow, on_intent: Rc<dyn Fn(Intent)>) {
     w.on_toggle_mute(move || f(Intent::ToggleMute));
     let f = on_intent.clone();
     w.on_toggle_deafen(move || f(Intent::ToggleDeafen));
+    let f = on_intent.clone();
+    w.on_toggle_go_live(move || f(Intent::ToggleGoLive));
+    let f = on_intent.clone();
+    w.on_stop_stream(move || f(Intent::StopStream));
     let f = on_intent.clone();
     w.on_set_status(move |s| f(Intent::SetStatus(s.to_string())));
     w.on_open_link(move |l| on_intent(Intent::OpenLink(l.to_string())));
