@@ -173,3 +173,21 @@ The in-call run used `QUIETCORD_JOIN_VOICE=<channel>`: alone in a guild voice ch
   `\Process(quietcord)\Working Set - Private` to separate private from shared pages, before M6.
 * Call audio verified by ear in a live DM call with another person (both directions, mute, deafen); the trace
   of that session was lost with the terminal, so this is not trace-backed.
+
+### M5 idle re-check: private vs shared memory (2026-12-07, untouched desktop)
+
+Alternating the pre-voice build (A/B "before", `d26aee3`-era) and the M5 build, sampling
+`\Process(*)\Working Set` and `\Working Set - Private` 30 s after READY:
+
+| Build | WS MB | Private WS MB | Shared WS MB | Private bytes MB | Image MiB |
+|---|---|---|---|---|---|
+| pre-M5, run 1 | 41.1 | 8.4 | 32.7 | 9.5 | 13.8 |
+| M5, run 1 | 44.2 | 8.7 | 35.5 | 9.8 | 16.5 |
+| pre-M5, run 2 | 41.6 | 8.7 | 32.8 | 9.6 | 13.8 |
+| M5, run 2 | 44.0 | 8.6 | 35.4 | 9.4 | 16.5 |
+
+**Closed: not a regression of the client's own memory.** Private working set is unchanged (8.4-8.7 MB); the
+whole +2.7 MB is shared pages, matching the image growing by 2.7 MiB (DAVE + Opus). The same pre-voice build
+measures 41 MB today versus 33-39 MB earlier, so the shared part moves with the desktop's state: compare
+builds on the same day. Same-day delta +7 %, inside the 10 % gate. From now on the benchmark should report
+private working set next to the total.

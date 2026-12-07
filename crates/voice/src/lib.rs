@@ -18,3 +18,4 @@ pub mod dave;
 pub mod ipdisc;
 pub mod proto;
 pub mod rtp;
+pub mod video;

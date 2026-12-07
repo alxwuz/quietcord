@@ -56,9 +56,10 @@ milestone starts. `cache` (SQLite) was planned for M3 and deliberately skipped (
 
 CI rows use the fake gateway; the last rows are a real account on a home PC (see BENCHMARKS.md, not comparable with CI).
 
-**Open before M6:** M5's idle working set (44.1 MB) is above the earlier 33-39 MB spread although private bytes fell;
-re-run idle with a private-working-set counter to confirm it is shared pages (BENCHMARKS.md, M5). Optional:
-stop the render stream while nobody talks (removes ~100 wake-ups/s in calls).
+**Closed:** M5's higher idle working set is shared pages from the larger image, not the client's memory
+(private working set unchanged; same-day +7 %, BENCHMARKS.md "M5 idle re-check"). Compare builds on the same day
+and report private working set too. Optional: stop the render stream while nobody talks (removes ~100
+wake-ups/s in calls).
 
 ## 4. Real-account verification (needs the Windows PC)
 
