@@ -1,0 +1,212 @@
+//! One voice call: voice gateway connection + UDP media + transport crypto + DAVE.
+//!
+//! The caller feeds 20 ms Opus frames in ([`Cmd::Opus`]) and gets each participant's decrypted Opus
+//! frames out ([`CallEvent::Audio`]); audio devices and codecs live outside this module. Received
+//! audio is handed over with `try_send`: if the consumer lags, frames are dropped rather than
+//! stalling the network side.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+use tokio::time::{Instant, interval_at, timeout};
+use tokio_tungstenite::Connector;
+
+use crate::conn::{self, End, Event, Out};
+use crate::dave::Dave;
+use crate::proto::{self, Incoming, Join};
+use crate::{ipdisc, rtp};
+
+/// Samples per 20 ms frame at 48 kHz (the RTP timestamp step).
+const FRAME_SAMPLES: u32 = 960;
+/// Opus silence frame, sent five times when we stop talking (Discord docs).
+const SILENCE: [u8; 3] = [0xF8, 0xFF, 0xFE];
+/// UDP keepalive (impl: discord.js): 8 bytes, a little-endian counter, every 5 s. Keeps NAT mappings alive.
+const KEEPALIVE_EVERY: Duration = Duration::from_secs(5);
+const DISCOVERY_TRIES: u32 = 3;
+const DISCOVERY_WAIT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cmd {
+    /// One 20 ms Opus frame to send.
+    Opus(Vec<u8>),
+    /// We stopped talking: send the silence frames and clear the speaking flag.
+    StopTalking,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallEvent {
+    /// Media is flowing (transport keys in place). `dave_version` 0 = not end-to-end encrypted.
+    Connected { dave_version: u16 },
+    /// Someone's speaking indicator.
+    Speaking { user_id: u64, speaking: bool },
+    /// One decrypted Opus frame from a participant.
+    Audio { user_id: u64, sequence: u16, opus: Vec<u8> },
+    Joined(Vec<u64>),
+    Left(u64),
+    Reconnecting,
+}
+
+pub struct Config {
+    pub join: Join,
+    /// Normally `join.url()`; tests use `ws://`.
+    pub url: String,
+    pub connector: Option<Connector>,
+}
+
+struct Media {
+    udp: UdpSocket,
+    ssrc: u32,
+    transport: Option<rtp::Transport>,
+    sequence: u16,
+    timestamp: u32,
+    talking: bool,
+    keepalive: u32,
+}
+
+/// Run the call until it ends (`cmds` closed = we left).
+pub async fn run(
+    cfg: Config,
+    events: mpsc::Sender<CallEvent>,
+    mut cmds: mpsc::Receiver<Cmd>,
+) -> End {
+    let (etx, mut erx) = mpsc::channel(64);
+    let (otx, orx) = mpsc::unbounded_channel();
+    let user_id = cfg.join.user_id;
+    let mut dave = Dave::new(user_id, cfg.join.channel_id);
+    let mut gw = tokio::spawn(conn::run(cfg.join, cfg.url, cfg.connector, etx, orx));
+    let mut media: Option<Media> = None;
+    let mut users: HashMap<u32, u64> = HashMap::new();
+    let mut buf = vec![0u8; 2048];
+    let mut out = Vec::with_capacity(1500);
+    let mut keepalive = interval_at(Instant::now() + KEEPALIVE_EVERY, KEEPALIVE_EVERY);
+
+    loop {
+        tokio::select! {
+            end = &mut gw => return end.unwrap_or(End::Left),
+            ev = erx.recv() => {
+                let Some(ev) = ev else { continue };
+                let m = match ev {
+                    Event::Msg(m) => m,
+                    Event::Reconnecting { .. } => {
+                        let _ = events.try_send(CallEvent::Reconnecting);
+                        continue;
+                    }
+                };
+                match &m {
+                    Incoming::Ready { ssrc, ip, port, .. } => {
+                        match open_media(*ssrc, ip, *port).await {
+                            Some((udp, addr, port)) => {
+                                let _ = otx.send(Out::Text(proto::select_protocol(&addr, port)));
+                                media = Some(Media { udp, ssrc: *ssrc, transport: None, sequence: fastrand::u16(..), timestamp: fastrand::u32(..), talking: false, keepalive: 0 });
+                            }
+                            None => return End::Gone(0), // UDP blocked: no media path
+                        }
+                    }
+                    Incoming::SessionDescription { secret_key, dave_protocol_version, .. } => {
+                        if let Some(md) = &mut media {
+                            md.transport = Some(rtp::Transport::new(secret_key));
+                        }
+                        let _ = events.send(CallEvent::Connected { dave_version: *dave_protocol_version }).await;
+                    }
+                    Incoming::Speaking { user_id, ssrc, speaking } => {
+                        users.insert(*ssrc, *user_id);
+                        let _ = events.try_send(CallEvent::Speaking { user_id: *user_id, speaking: *speaking != 0 });
+                    }
+                    Incoming::ClientsConnect(ids) => { let _ = events.try_send(CallEvent::Joined(ids.clone())); }
+                    Incoming::ClientDisconnect(id) => {
+                        users.retain(|_, u| u != id);
+                        let _ = events.try_send(CallEvent::Left(*id));
+                    }
+                    _ => {}
+                }
+                for o in dave.handle(&m) {
+                    let _ = otx.send(o);
+                }
+            }
+            got = recv(&media, &mut buf) => {
+                let Some(n) = got else { continue };
+                let Some(md) = &media else { continue };
+                let Some(t) = &md.transport else { continue };
+                let Ok(p) = t.open(&mut buf[..n]) else { continue };
+                let Some(&uid) = users.get(&p.ssrc) else { continue };
+                if p.payload == SILENCE {
+                    continue;
+                }
+                if let Some(opus) = dave.decrypt(uid, p.payload) {
+                    let _ = events.try_send(CallEvent::Audio { user_id: uid, sequence: p.sequence, opus });
+                }
+            }
+            cmd = cmds.recv() => {
+                let Some(cmd) = cmd else {
+                    gw.abort();
+                    return End::Left;
+                };
+                let Some(md) = &mut media else { continue };
+                match cmd {
+                    Cmd::Opus(frame) => {
+                        if !md.talking {
+                            md.talking = true;
+                            let _ = otx.send(Out::Text(proto::speaking(md.ssrc, proto::SPEAKING_MIC)));
+                        }
+                        if let Some(enc) = dave.encrypt(&frame) {
+                            send_frame(md, &enc, &mut out).await;
+                        }
+                    }
+                    Cmd::StopTalking if md.talking => {
+                        for _ in 0..5 {
+                            send_frame(md, &SILENCE, &mut out).await;
+                        }
+                        md.talking = false;
+                        let _ = otx.send(Out::Text(proto::speaking(md.ssrc, 0)));
+                    }
+                    Cmd::StopTalking => {}
+                }
+            }
+            _ = keepalive.tick() => {
+                if let Some(md) = &mut media {
+                    md.keepalive = md.keepalive.wrapping_add(1);
+                    let mut k = [0u8; 8];
+                    k[..4].copy_from_slice(&md.keepalive.to_le_bytes());
+                    let _ = md.udp.send(&k).await;
+                }
+            }
+        }
+    }
+}
+
+async fn recv(media: &Option<Media>, buf: &mut [u8]) -> Option<usize> {
+    match media {
+        Some(m) => m.udp.recv(buf).await.ok(),
+        None => std::future::pending().await,
+    }
+}
+
+async fn send_frame(md: &mut Media, payload: &[u8], out: &mut Vec<u8>) {
+    let Some(t) = &mut md.transport else { return };
+    t.seal(md.ssrc, md.sequence, md.timestamp, payload, out);
+    md.sequence = md.sequence.wrapping_add(1);
+    md.timestamp = md.timestamp.wrapping_add(FRAME_SAMPLES);
+    let _ = md.udp.send(out).await;
+}
+
+/// Connect a UDP socket to the voice server and learn our external address (IP discovery).
+async fn open_media(ssrc: u32, ip: &str, port: u16) -> Option<(UdpSocket, String, u16)> {
+    let server: SocketAddr = format!("{ip}:{port}").parse().ok()?;
+    let bind = if server.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+    let udp = UdpSocket::bind(bind).await.ok()?;
+    udp.connect(server).await.ok()?;
+    let req = ipdisc::request(ssrc);
+    let mut buf = [0u8; 128];
+    for _ in 0..DISCOVERY_TRIES {
+        udp.send(&req).await.ok()?;
+        if let Ok(Ok(n)) = timeout(DISCOVERY_WAIT, udp.recv(&mut buf)).await
+            && let Some((addr, port)) = ipdisc::parse_response(&buf[..n])
+        {
+            return Some((udp, addr, port));
+        }
+    }
+    None
+}

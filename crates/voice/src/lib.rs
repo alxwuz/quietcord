@@ -7,7 +7,9 @@
 //! * [`proto`]: voice gateway v8 messages, JSON and binary (DAVE).
 //! * [`conn`]: the voice gateway connection task (heartbeat, resume, close codes).
 //! * [`dave`]: DAVE end-to-end encryption state for a call (on `davey`).
+//! * [`call`]: one call: gateway + UDP media + transport crypto + DAVE; Opus frames in and out.
 
+pub mod call;
 pub mod conn;
 pub mod dave;
 pub mod ipdisc;
