@@ -27,7 +27,8 @@ fn row(id: u64, author: &str, body: &str) -> MessageRow {
         raw: body.into(),
         reply: String::new(),
         extras: String::new(),
-        reactions: String::new(),
+        reactions: vec![],
+        author_id: id + 100,
         state: SendState::Sent,
         edited: false,
         own: author == "me",
@@ -128,7 +129,11 @@ fn main() {
         row(13, "carol", "• one\n• two\n\n`a` ~~gone~~ ‹spoiler›"),
     ];
     rows[2].reply = "alice: hello world".into();
-    rows[2].reactions = "👍 2 · 🎉 1".into();
+    rows[2].reactions = vec![
+        ReactionChip { label: "👍".into(), count: 2, me: true, key: "👍".into() },
+        ReactionChip { label: "🎉".into(), count: 1, me: false, key: "🎉".into() },
+        ReactionChip { label: ":ferris:".into(), count: 4, me: false, key: "ferris:42".into() },
+    ];
     rows[3].extras = "📎 report.pdf (12 KB)".into();
     rows[1].thumb = Some(Thumb {
         url: "thumb:cat.png".into(),

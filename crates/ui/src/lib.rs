@@ -115,13 +115,25 @@ pub struct MessageRow {
     /// One-line preview of the message replied to, or empty.
     pub reply: String,
     pub extras: String,
-    pub reactions: String,
+    pub reactions: Vec<ReactionChip>,
+    pub author_id: u64,
     pub state: SendState,
     pub edited: bool,
     pub own: bool,
     /// Image URL of the author's picture, or empty.
     pub avatar: String,
     pub thumb: Option<Thumb>,
+}
+
+/// One reaction under a message; clicking it toggles your own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReactionChip {
+    /// The emoji, or `:name:` for a custom one.
+    pub label: String,
+    pub count: u32,
+    pub me: bool,
+    /// What the reaction endpoints take (`Emoji::api_key`).
+    pub key: String,
 }
 
 /// An image shown in a message (the first image attachment or embed image).
@@ -196,8 +208,8 @@ pub enum Intent {
         text: String,
     },
     Delete(u64),
-    /// Toggle the default reaction on a message.
-    React(u64),
+    /// Toggle a reaction on a message: `None` = the default one (the bar's button).
+    React { id: u64, emoji: Option<String> },
     /// Remove a failed local message by its nonce.
     Discard(String),
     LoadOlder,
@@ -439,7 +451,9 @@ struct Meta {
     key: String,
     raw: String,
     author: String,
+    author_id: u64,
     own: bool,
+    reactions: Vec<String>,
 }
 
 #[derive(Default)]
@@ -470,7 +484,16 @@ fn item(r: &MessageRow) -> MessageItem {
         body,
         reply: r.reply.as_str().into(),
         extras: r.extras.as_str().into(),
-        reactions: r.reactions.as_str().into(),
+        reactions: slint::ModelRc::new(slint::VecModel::from(
+            r.reactions
+                .iter()
+                .map(|c| ReactionItem {
+                    label: c.label.as_str().into(),
+                    count: c.count as i32,
+                    me: c.me,
+                })
+                .collect::<Vec<_>>(),
+        )),
         state: r.state as i32,
         edited: r.edited,
         own: r.own,
@@ -500,7 +523,9 @@ fn meta(r: &MessageRow) -> Meta {
         key: r.key.clone(),
         raw: r.raw.clone(),
         author: r.author.clone(),
+        author_id: r.author_id,
         own: r.own,
+        reactions: r.reactions.iter().map(|c| c.key.clone()).collect(),
     }
 }
 
@@ -862,7 +887,26 @@ fn wire(w: &MainWindow, on_intent: Rc<dyn Fn(Intent)>) {
     let (f, r) = (on_intent.clone(), row.clone());
     w.on_row_react(move |i| {
         if let Some((id, ..)) = r(i).filter(|m| m.0 != 0) {
-            f(Intent::React(id));
+            f(Intent::React { id, emoji: None });
+        }
+    });
+    let f = on_intent.clone();
+    w.on_row_react_chip(move |i, chip| {
+        let hit = IDS.with(|s| {
+            let s = s.borrow();
+            let m = s.metas.get(usize::try_from(i).ok()?)?;
+            let key = m.reactions.get(usize::try_from(chip).ok()?)?.clone();
+            (m.id != 0).then_some((m.id, key))
+        });
+        if let Some((id, key)) = hit {
+            f(Intent::React { id, emoji: Some(key) });
+        }
+    });
+    let f = on_intent.clone();
+    w.on_row_profile(move |i| {
+        let user = IDS.with(|s| s.borrow().metas.get(usize::try_from(i).ok()?).map(|m| m.author_id));
+        if let Some(u) = user.filter(|u| *u != 0) {
+            f(Intent::OpenProfile(u));
         }
     });
     let (f, r) = (on_intent.clone(), row);

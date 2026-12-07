@@ -151,14 +151,20 @@ fn size(bytes: u64) -> String {
     }
 }
 
-fn reaction(r: &Reaction) -> String {
+/// A clickable chip. Custom emoji show as `:name:` (their images are not loaded yet).
+fn reaction(r: &Reaction) -> Option<ui::ReactionChip> {
     let e = &r.emoji;
-    let name = match (&e.name, e.id) {
+    let label = match (&e.name, e.id) {
         (Some(n), None) => n.clone(),
         (Some(n), Some(_)) => format!(":{n}:"),
-        _ => "?".into(),
+        _ => return None,
     };
-    format!("{name} {}{}", r.count, if r.me { " (you)" } else { "" })
+    Some(ui::ReactionChip {
+        label,
+        count: r.count,
+        me: r.me,
+        key: e.api_key()?,
+    })
 }
 
 fn reply_preview(m: &Message) -> String {
@@ -206,12 +212,8 @@ pub fn message_row(s: &Store, guild: Option<u64>, e: &Entry) -> ui::MessageRow {
             .map(reply_preview)
             .unwrap_or_default(),
         extras: extras.join("\n"),
-        reactions: m
-            .reactions
-            .iter()
-            .map(reaction)
-            .collect::<Vec<_>>()
-            .join("  ·  "),
+        reactions: m.reactions.iter().filter_map(reaction).collect(),
+        author_id: m.author.id,
         state: match e.state {
             SendState::Sent => ui::SendState::Sent,
             SendState::Sending => ui::SendState::Sending,
@@ -315,7 +317,9 @@ pub fn profile(
             .values()
             .find_map(|it| it.member.as_ref().filter(|m| m.user.id == user))
     });
-    let m = listed?;
+    let Some(m) = listed else {
+        return author_profile(s, user, about);
+    };
     let roles: Vec<&str> = guild
         .map(|g| m.roles.iter().filter_map(|r| s.role_name(g, *r)).collect())
         .unwrap_or_default();
@@ -327,6 +331,32 @@ pub fn profile(
         roles: roles.join(", "),
         about: about.unwrap_or_default(),
         avatar: avatar_url(&m.user, 128),
+    })
+}
+
+/// Card for someone not in the loaded member list (a message author, a DM partner): what the
+/// open channel's messages say about them, plus their presence if they are a friend.
+fn author_profile(s: &Store, user: u64, about: Option<String>) -> Option<ui::ProfileRow> {
+    let a = s.open_channel()?.entries.iter().find_map(|e| {
+        let m = &e.msg;
+        if m.author.id == user {
+            Some(&m.author)
+        } else {
+            m.referenced_message
+                .as_deref()
+                .map(|r| &r.author)
+                .filter(|a| a.id == user)
+        }
+    })?;
+    let p = s.presence(user);
+    Some(ui::ProfileRow {
+        name: a.display_name().to_owned(),
+        username: a.username.clone(),
+        status: status(p.map_or(Status::Offline, |p| p.status)),
+        activity: p.and_then(|p| p.activity_line()).unwrap_or_default(),
+        roles: String::new(),
+        about: about.unwrap_or_default(),
+        avatar: avatar_url(a, 128),
     })
 }
 

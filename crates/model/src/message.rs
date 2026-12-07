@@ -98,6 +98,17 @@ pub struct Emoji {
     pub name: Option<String>,
 }
 
+impl Emoji {
+    /// The form the reaction endpoints take: the unicode emoji itself, or `name:id` for a custom one.
+    pub fn api_key(&self) -> Option<String> {
+        match (&self.name, self.id) {
+            (Some(n), Some(id)) => Some(format!("{n}:{id}")),
+            (Some(n), None) => Some(n.clone()),
+            (None, _) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Reaction {
     #[serde(default)]

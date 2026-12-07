@@ -543,6 +543,11 @@ impl Store {
         self.open.as_ref()
     }
 
+    /// A friend's presence (from READY / PRESENCE_UPDATE), if known.
+    pub fn presence(&self, user: u64) -> Option<&Presence> {
+        self.presences.get(&user)
+    }
+
     /// Start showing `id`; the previous window is dropped (it is re-fetched on reopen).
     pub fn open(&mut self, id: u64, guild: Option<u64>) -> Diff {
         self.open = Some(OpenChannel {

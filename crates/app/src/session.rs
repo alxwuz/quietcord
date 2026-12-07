@@ -309,18 +309,19 @@ impl Session {
                 let rest = self.rest.clone();
                 self.spawn(async move { rest.delete_message(channel, id).await });
             }
-            ui::Intent::React(id) => {
+            ui::Intent::React { id, emoji } => {
                 let Some(channel) = self.channel else { return };
+                let emoji = emoji.unwrap_or_else(|| REACTION.to_owned());
                 let mine = self.store.open_channel().and_then(|o| {
                     let m = &o.entries.iter().find(|e| e.msg.id == id)?.msg;
                     m.reactions
                         .iter()
-                        .find(|r| r.emoji.name.as_deref() == Some(REACTION))
+                        .find(|r| r.emoji.api_key().as_deref() == Some(emoji.as_str()))
                         .map(|r| r.me)
                 });
                 let rest = self.rest.clone();
                 self.spawn(
-                    async move { rest.react(channel, id, REACTION, mine != Some(true)).await },
+                    async move { rest.react(channel, id, &emoji, mine != Some(true)).await },
                 );
             }
             ui::Intent::Discard(key) => {
@@ -400,7 +401,11 @@ impl Session {
                     let _ = done.send(Done::Profile { user, about });
                 });
             }
-            ui::Intent::CloseProfile => self.profile = None,
+            ui::Intent::CloseProfile => {
+                // Found live: without this the card (and its full-window click-catcher) never closed.
+                self.profile = None;
+                self.emit(ui::Update::Profile(None));
+            }
         }
     }
 
@@ -452,13 +457,19 @@ impl Session {
         }
     }
 
+    /// Verified live: a channel's `last_message_id` is not rewound when its newest message is
+    /// deleted, so it can be newer than anything history returns. Acking only the newest fetched
+    /// message then leaves the channel unread forever; ack the newer of the two (as the official
+    /// client does), also when the fetched page is empty.
     fn ack_if_unread(&self, channel: u64, newest: Option<u64>) {
-        let Some(id) = newest else { return };
-        let unread = self
-            .store
-            .channel(self.guild, channel)
-            .map(|c| self.store.unread(c));
-        if unread.is_some_and(|u| u.unread || u.mentions > 0) {
+        let Some(c) = self.store.channel(self.guild, channel) else {
+            return;
+        };
+        let Some(id) = newest.max(c.last_message_id) else {
+            return;
+        };
+        let u = self.store.unread(c);
+        if u.unread || u.mentions > 0 {
             let rest = self.rest.clone();
             self.spawn(async move { rest.ack(channel, id).await });
         }
@@ -646,6 +657,39 @@ mod tests {
                 rows.splice(0..0, r);
             }
         }
+    }
+
+    /// Found live: the newest message was deleted, so `last_message_id` (1200) is newer than
+    /// anything history returns (1000). The ack must name 1200, or the badge never clears.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ack_covers_last_message_id_newer_than_history() {
+        let (base, log) = stub();
+        let tls = crate::tls().unwrap();
+        let rest = Rest::new(&base, (*tls).clone(), Some("t".into())).unwrap();
+        let (gw, _gw_rx) = mpsc::unbounded_channel();
+        let (mut s, mut done) = Session::new(rest, gw, None);
+        let mut r = ready();
+        r.guilds[0].channels[0].last_message_id = Some(1200);
+        s.on_ready(r);
+        s.on_intent(ui::Intent::SelectGuild(Some(100)));
+        s.on_intent(ui::Intent::SelectChannel(11));
+        let d = done.recv().await.unwrap();
+        s.on_done(d);
+        for _ in 0..200 {
+            if log.lock().unwrap().iter().any(|l| l.contains("/ack")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let acks: Vec<String> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains("/ack"))
+            .cloned()
+            .collect();
+        assert_eq!(acks.len(), 1, "{acks:?}");
+        assert!(acks[0].starts_with("POST /channels/11/messages/1200/ack"), "{acks:?}");
     }
 
     #[tokio::test(flavor = "current_thread")]
