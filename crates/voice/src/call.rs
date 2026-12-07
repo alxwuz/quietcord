@@ -40,6 +40,8 @@ pub enum Cmd {
 pub enum CallEvent {
     /// Media is flowing (transport keys in place). `dave_version` 0 = not end-to-end encrypted.
     Connected { dave_version: u16 },
+    /// Our frames became (or stopped being) end-to-end encrypted: the DAVE group is (not) in place.
+    Encrypted(bool),
     /// Someone's speaking indicator.
     Speaking { user_id: u64, speaking: bool },
     /// One decrypted Opus frame from a participant.
@@ -82,6 +84,7 @@ pub async fn run(
     let mut buf = vec![0u8; 2048];
     let mut out = Vec::with_capacity(1500);
     let mut keepalive = interval_at(Instant::now() + KEEPALIVE_EVERY, KEEPALIVE_EVERY);
+    let mut e2ee = false;
     // Trace only: (user, decrypted?) pairs already reported.
     let mut heard: std::collections::HashSet<(u64, bool)> = std::collections::HashSet::new();
 
@@ -137,8 +140,12 @@ pub async fn run(
                     }
                     let _ = otx.send(o);
                 }
-                if model::trace::enabled() && matches!(m, Incoming::ExecuteTransition { .. } | Incoming::Welcome { .. }) {
-                    eprintln!("[voice] dave version {}, privacy code {:?}", dave.version(), dave.privacy_code());
+                if dave.is_e2ee() != e2ee {
+                    e2ee = !e2ee;
+                    if model::trace::enabled() {
+                        eprintln!("[voice] end-to-end encrypted: {e2ee} (dave {}, privacy code {:?})", dave.version(), dave.privacy_code());
+                    }
+                    let _ = events.try_send(CallEvent::Encrypted(e2ee));
                 }
             }
             got = recv(&media, &mut buf) => {

@@ -50,6 +50,25 @@ pub struct ChannelRow {
     pub mentions: u32,
     /// The other person's status, for one-to-one DMs.
     pub status: Option<Status>,
+    /// DMs only: a call is going on there, or ringing you.
+    pub call: CallMark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CallMark {
+    #[default]
+    None,
+    Active,
+    RingingYou,
+}
+
+/// The call button in an open DM's header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallButton {
+    /// Not a DM, or you are already in this call.
+    Hidden,
+    Start,
+    Join,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,6 +238,8 @@ pub enum Update {
     CanSend(bool),
     /// The voice panel above the user panel; `None` hides it (not in a call).
     Voice(Option<VoiceRow>),
+    /// The call button in the open DM's header.
+    CallButton(CallButton),
     Status(String),
     /// A requested image as (width, height, RGBA bytes); `None` if it could not be loaded.
     Image {
@@ -258,6 +279,8 @@ pub enum Intent {
     /// A voice channel was clicked.
     JoinVoice(u64),
     LeaveVoice,
+    /// The open DM's call button: start a call (and ring) or join the running one.
+    Call,
     /// "online", "idle", "dnd" or "invisible".
     SetStatus(String),
     /// A row on screen shows this image; `width`×`height` physical pixels. Asked once per URL.
@@ -765,6 +788,11 @@ fn apply(w: &MainWindow, u: Update) {
                     mentions: c.mentions as i32,
                     selected: c.id.is_some() && c.id == selected,
                     status: c.status.map_or(-1, status_int),
+                    call: match c.call {
+                        CallMark::None => 0,
+                        CallMark::Active => 1,
+                        CallMark::RingingYou => 2,
+                    },
                 })
                 .collect();
             IDS.with(|i| {
@@ -784,6 +812,11 @@ fn apply(w: &MainWindow, u: Update) {
         }
         Update::Batch(list) => list.into_iter().for_each(|u| apply(w, u)),
         Update::CanSend(b) => w.set_can_send(b),
+        Update::CallButton(b) => w.set_call_button(match b {
+            CallButton::Hidden => 0,
+            CallButton::Start => 1,
+            CallButton::Join => 2,
+        }),
         Update::Voice(v) => match v {
             Some(v) => {
                 w.set_voice_title(v.title.into());
@@ -1122,6 +1155,8 @@ fn wire(w: &MainWindow, on_intent: Rc<dyn Fn(Intent)>) {
     w.on_close_profile(move || f(Intent::CloseProfile));
     let f = on_intent.clone();
     w.on_leave_voice(move || f(Intent::LeaveVoice));
+    let f = on_intent.clone();
+    w.on_call_clicked(move || f(Intent::Call));
     let f = on_intent.clone();
     w.on_set_status(move |s| f(Intent::SetStatus(s.to_string())));
     w.on_open_link(move |l| on_intent(Intent::OpenLink(l.to_string())));

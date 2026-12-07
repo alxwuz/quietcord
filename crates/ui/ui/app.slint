@@ -19,7 +19,8 @@ global Theme {
 export struct GuildItem { name: string, initial: string, unread: bool, mentions: int, selected: bool, icon: image, icon-url: string }
 // kind: 0 category header, 1 text-like, 2 voice, 3 direct message
 // status: -1 none, 0 offline, 1 online, 2 idle, 3 do not disturb
-export struct ChannelItem { title: string, kind: int, unread: bool, mentions: int, selected: bool, status: int }
+// call (DMs): 0 none, 1 a call is going on, 2 it is ringing you
+export struct ChannelItem { title: string, kind: int, unread: bool, mentions: int, selected: bool, status: int, call: int }
 // known: false = a row Discord has not sent (outside the subscribed ranges)
 export struct MemberItem { header: bool, known: bool, name: string, sub: string, status: int, has-color: bool, color: color, avatar: image, avatar-url: string }
 export struct ProfileItem { name: string, username: string, status: int, activity: string, roles: string, about: string, avatar: image, avatar-url: string }
@@ -63,7 +64,8 @@ global Icons {
     out property <string> edit: "M3 17.25V21h3.75L17.8 9.94l-3.75-3.75L3 17.25zM20.7 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z";
     out property <string> delete: "M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z";
     out property <string> hang-up: "M12 9c-1.6 0-3.15.25-4.6.72v3.1c0 .39-.23.74-.56.9-.98.49-1.87 1.12-2.66 1.85-.18.18-.43.28-.7.28-.28 0-.53-.11-.71-.29L.29 13.08c-.18-.17-.29-.42-.29-.7 0-.28.11-.53.29-.71C3.34 8.78 7.46 7 12 7s8.66 1.78 11.71 4.67c.18.18.29.43.29.71 0 .28-.11.53-.29.71l-2.48 2.48c-.18.18-.43.29-.71.29-.27 0-.52-.11-.7-.28-.79-.74-1.69-1.36-2.67-1.85-.33-.16-.56-.5-.56-.9v-3.1C15.15 9.25 13.6 9 12 9z";
-    out property <string> lock: "M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z";
+    out property <string> phone: "M6.62 10.79c1.44 2.83 3.76 5.14 6.59 6.59l2.2-2.2c.27-.27.67-.36 1.02-.24 1.12.37 2.33.57 3.57.57.55 0 1 .45 1 1V20c0 .55-.45 1-1 1-9.39 0-17-7.61-17-17 0-.55.45-1 1-1h3.5c.55 0 1 .45 1 1 0 1.25.2 2.45.57 3.57.11.35.03.74-.25 1.02l-2.2 2.2z";
+    out property <string> lock:"M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z";
 }
 
 component Icon inherits Path {
@@ -136,7 +138,7 @@ component ChannelButton inherits Rectangle {
     background: item.selected ? Theme.hover : ta.has-hover && item.kind != 0 ? Theme.hover : transparent;
     border-radius: 4px;
     accessible-role: button; // must be constant; headers are announced by label
-    accessible-label: (item.kind == 0 ? "Category " : "") + item.title + (item.status >= 0 ? ", " + Names.status(item.status) : "") + (item.mentions > 0 ? ", " + item.mentions + " mentions" : item.unread ? ", unread" : "");
+    accessible-label: (item.kind == 0 ? "Category " : "") + item.title + (item.status >= 0 ? ", " + Names.status(item.status) : "") + (item.call == 2 ? ", calling you" : item.call == 1 ? ", call in progress" : "") + (item.mentions > 0 ? ", " + item.mentions + " mentions" : item.unread ? ", unread" : "");
     HorizontalLayout {
         padding-left: item.kind == 0 ? 6px : 12px;
         padding-right: 8px;
@@ -149,6 +151,10 @@ component ChannelButton inherits Rectangle {
             font-weight: item.unread || item.kind == 0 ? 700 : 400;
             vertical-alignment: center;
             overflow: elide;
+        }
+        if item.call > 0: VerticalLayout {
+            alignment: center;
+            Icon { commands: Icons.phone; width: 14px; height: 14px; fill: item.call == 2 ? Theme.accent : #23a55a; }
         }
         VerticalLayout { alignment: center; Badge { mentions: item.mentions; } }
     }
@@ -408,6 +414,9 @@ export component MainWindow inherits Window {
     in property <string> voice-status;
     in property <bool> voice-encrypted;
     callback leave-voice;
+    // open DM's call button: 0 hidden, 1 start a call, 2 join the running call
+    in property <int> call-button;
+    callback call-clicked;
     callback attach;
     callback clear-attachment;
     callback need-image(string, int, int);
@@ -563,7 +572,20 @@ export component MainWindow inherits Window {
                 visible: root.has-channel;
                 Rectangle {
                     height: 48px;
-                    Text { x: 16px; text: root.chat-title; color: Theme.bright; font-size: 15px; font-weight: 700; vertical-alignment: center; overflow: elide; width: parent.width - 96px; }
+                    Text { x: 16px; text: root.chat-title; color: Theme.bright; font-size: 15px; font-weight: 700; vertical-alignment: center; overflow: elide; width: parent.width - 96px - (root.call-button > 0 ? 110px : 0px); }
+                    if root.call-button > 0: Rectangle {
+                        x: parent.width - self.width - (root.has-members ? 96px : 12px); width: 100px; height: 26px; border-radius: 4px;
+                        background: callta.has-hover ? #1a7f45 : #23a55a;
+                        accessible-role: button;
+                        accessible-label: root.call-button == 2 ? "Join call" : "Start call";
+                        accessible-action-default => { root.call-clicked(); }
+                        HorizontalLayout {
+                            alignment: center; spacing: 6px;
+                            VerticalLayout { alignment: center; Icon { commands: Icons.phone; width: 14px; height: 14px; fill: Theme.bright; } }
+                            Text { text: root.call-button == 2 ? "Join call" : "Start call"; color: Theme.bright; font-size: 12px; font-weight: 600; vertical-alignment: center; }
+                        }
+                        callta := TouchArea { mouse-cursor: pointer; clicked => { root.call-clicked(); } }
+                    }
                     if root.has-members: Rectangle {
                         x: parent.width - self.width - 12px; width: 72px; height: 26px; border-radius: 4px;
                         background: mt.has-hover || root.show-members ? Theme.hover : transparent;

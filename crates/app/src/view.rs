@@ -107,6 +107,11 @@ pub fn channel_rows(s: &Store, guild: Option<u64>) -> (String, Vec<ChannelRow>) 
                     unread: u.unread,
                     mentions: u.mentions,
                     status: s.dm_status(c).map(status),
+                    call: match s.dm_call(c.id) {
+                        Some(call) if call.ringing.contains(&s.me) => ui::CallMark::RingingYou,
+                        Some(call) if !call.in_call.is_empty() => ui::CallMark::Active,
+                        _ => ui::CallMark::None,
+                    },
                 }
             })
             .collect();
@@ -128,6 +133,7 @@ pub fn channel_rows(s: &Store, guild: Option<u64>) -> (String, Vec<ChannelRow>) 
                 unread: false,
                 mentions: 0,
                 status: None,
+                call: ui::CallMark::None,
             });
         }
         for c in chans {
@@ -144,6 +150,7 @@ pub fn channel_rows(s: &Store, guild: Option<u64>) -> (String, Vec<ChannelRow>) 
                 unread: u.unread,
                 mentions: u.mentions,
                 status: None,
+                call: ui::CallMark::None,
             });
         }
     }

@@ -121,6 +121,16 @@ pub struct Store {
     presences: HashMap<u64, Presence>,
     /// This session's status as Discord reports it: "online", "idle", "dnd" or "invisible".
     pub my_status: String,
+    /// Active DM / group DM calls by channel.
+    calls: HashMap<u64, DmCall>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DmCall {
+    /// Being rung right now.
+    pub ringing: Vec<u64>,
+    /// In the call right now.
+    pub in_call: HashSet<u64>,
 }
 
 #[derive(Deserialize)]
@@ -227,6 +237,12 @@ struct ChannelEvent {
     channel: Channel,
     #[serde(default, deserialize_with = "opt")]
     guild_id: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ChannelIdOnly {
+    #[serde(deserialize_with = "snowflake")]
+    channel_id: u64,
 }
 
 #[derive(Deserialize)]
@@ -370,8 +386,46 @@ impl Store {
                     Err(_) => vec![],
                 }
             }
+            "CALL_CREATE" | "CALL_UPDATE" => match serde_json::from_str::<model::voice::Call>(d) {
+                Ok(c) => {
+                    let call = self.calls.entry(c.channel_id).or_default();
+                    call.ringing = c.ringing;
+                    call.in_call.extend(
+                        c.voice_states
+                            .iter()
+                            .filter(|v| v.channel_id == Some(c.channel_id))
+                            .map(|v| v.user_id),
+                    );
+                    vec![Diff::Channels(None)]
+                }
+                Err(_) => vec![],
+            },
+            "CALL_DELETE" => match serde_json::from_str::<ChannelIdOnly>(d) {
+                Ok(c) if self.calls.remove(&c.channel_id).is_some() => vec![Diff::Channels(None)],
+                _ => vec![],
+            },
+            "VOICE_STATE_UPDATE" => match serde_json::from_str::<model::voice::VoiceState>(d) {
+                // DM call participants: no guild id.
+                Ok(v) if v.guild_id.is_none() => {
+                    let before = self.calls.clone();
+                    for (ch, call) in &mut self.calls {
+                        if v.channel_id == Some(*ch) {
+                            call.in_call.insert(v.user_id);
+                        } else {
+                            call.in_call.remove(&v.user_id);
+                        }
+                    }
+                    if self.calls != before { vec![Diff::Channels(None)] } else { vec![] }
+                }
+                _ => vec![],
+            },
             _ => vec![],
         }
+    }
+
+    /// The active call in a DM, if any.
+    pub fn dm_call(&self, channel: u64) -> Option<&DmCall> {
+        self.calls.get(&channel)
     }
 
     fn channel_event(&mut self, t: &str, e: ChannelEvent) -> Vec<Diff> {
@@ -1118,6 +1172,33 @@ mod tests {
                 ), // text before voice; secret + empty category hidden
             ]
         );
+    }
+
+    /// DM calls as captured live: CALL_CREATE (ringing + voice states), participants via
+    /// VOICE_STATE_UPDATE without guild, ringing changes via CALL_UPDATE, then CALL_DELETE.
+    #[test]
+    fn dm_call_lifecycle_marks_the_dm_row() {
+        let mut s = store();
+        let mark = |s: &Store| {
+            crate::view::channel_rows(s, None).1.into_iter().find(|r| r.id == Some(20)).unwrap().call
+        };
+        assert_eq!(mark(&s), ui::CallMark::None);
+        let d = s.dispatch("CALL_CREATE", r#"{"channel_id":"20","message_id":"5","region":"sydney","ringing":["1"],"voice_states":[{"user_id":"2","channel_id":"20","session_id":"x"}],"ongoing_rings":{}}"#);
+        assert_eq!(d, vec![Diff::Channels(None)]);
+        assert_eq!(mark(&s), ui::CallMark::RingingYou);
+        assert_eq!(s.dm_call(20).unwrap().in_call, HashSet::from([2]));
+        // We stop being rung (answered elsewhere or declined): still an active call.
+        s.dispatch("CALL_UPDATE", r#"{"channel_id":"20","guild_id":null,"ringing":[]}"#);
+        assert_eq!(mark(&s), ui::CallMark::Active);
+        // A guild voice state does not touch DM calls; bob leaving the call does.
+        assert!(s.dispatch("VOICE_STATE_UPDATE", r#"{"user_id":"2","guild_id":"100","channel_id":"12","session_id":"y"}"#).is_empty());
+        s.dispatch("VOICE_STATE_UPDATE", r#"{"user_id":"2","guild_id":null,"channel_id":null,"session_id":"x"}"#);
+        assert_eq!(mark(&s), ui::CallMark::None, "nobody in it any more");
+        s.dispatch("VOICE_STATE_UPDATE", r#"{"user_id":"2","channel_id":"20","session_id":"x"}"#);
+        assert_eq!(mark(&s), ui::CallMark::Active);
+        assert_eq!(s.dispatch("CALL_DELETE", r#"{"channel_id":"20"}"#), vec![Diff::Channels(None)]);
+        assert_eq!(s.dm_call(20), None);
+        assert!(s.dispatch("CALL_DELETE", r#"{"channel_id":"20"}"#).is_empty());
     }
 
     /// Found live: read-only channels let you type and only failed with a 403 on send.

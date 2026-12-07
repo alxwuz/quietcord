@@ -94,6 +94,7 @@ fn main() {
                     unread: false,
                     mentions: 0,
                     status: None,
+                    call: ui::CallMark::None,
                 },
                 ChannelRow {
                     id: Some(2),
@@ -102,6 +103,7 @@ fn main() {
                     unread: true,
                     mentions: 0,
                     status: None,
+                    call: ui::CallMark::None,
                 },
                 ChannelRow {
                     id: Some(3),
@@ -110,6 +112,7 @@ fn main() {
                     unread: false,
                     mentions: 0,
                     status: Some(Status::Idle),
+                    call: ui::CallMark::Active,
                 },
             ],
             selected: Some(2),

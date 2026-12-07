@@ -37,6 +37,24 @@ pub struct VoiceServer {
     pub endpoint: Option<String>,
 }
 
+fn sfs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u64>, D::Error> {
+    Ok(Vec::<String>::deserialize(d)?.iter().filter_map(|s| s.parse().ok()).collect())
+}
+
+/// `CALL_CREATE` / `CALL_UPDATE` (a DM or group DM call). Verified live: CREATE carries `voice_states`,
+/// UPDATE only the changed ringing list; participants then come and go via `VOICE_STATE_UPDATE`
+/// with no `guild_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Call {
+    #[serde(deserialize_with = "snowflake")]
+    pub channel_id: u64,
+    /// Users being rung right now.
+    #[serde(default, deserialize_with = "sfs")]
+    pub ringing: Vec<u64>,
+    #[serde(default)]
+    pub voice_states: Vec<VoiceState>,
+}
+
 /// Op 4: join `channel` (in `guild`, or a DM call when `None`), or leave voice with `channel: None`.
 pub fn voice_state_payload(guild: Option<u64>, channel: Option<u64>, mute: bool, deaf: bool) -> String {
     serde_json::json!({"op": 4, "d": {
@@ -74,5 +92,15 @@ mod tests {
         assert_eq!((srv.guild_id, srv.endpoint.as_deref()), (Some(1), Some("c-ams.discord.media:443")));
         let pending: VoiceServer = serde_json::from_str(r#"{"token":"t","guild_id":"1","endpoint":null}"#).unwrap();
         assert_eq!(pending.endpoint, None);
+
+        // Shapes as captured live.
+        let c: Call = serde_json::from_str(
+            r#"{"channel_id":"9","message_id":"8","region":"sydney","ringing":["1","2"],"ongoing_rings":{},
+                "embedded_activities":[],"voice_states":[{"user_id":"3","channel_id":"9","session_id":"s"}]}"#,
+        )
+        .unwrap();
+        assert_eq!((c.channel_id, c.ringing.as_slice(), c.voice_states[0].user_id), (9, &[1u64, 2][..], 3));
+        let u: Call = serde_json::from_str(r#"{"channel_id":"9","guild_id":null,"ringing":[]}"#).unwrap();
+        assert!(u.voice_states.is_empty());
     }
 }

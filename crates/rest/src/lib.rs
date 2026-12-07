@@ -208,6 +208,15 @@ impl Rest {
             .map(drop)
     }
 
+    /// Ring everyone in a DM / group DM after starting a call there (`recipients: null` = all).
+    // shortcut: from community docs, unverified live; the call itself works without it.
+    pub async fn ring(&self, channel: u64) -> Result<(), Error> {
+        let path = format!("/channels/{channel}/call/ring");
+        self.send(Method::POST, &path, Some(json!({ "recipients": null })))
+            .await
+            .map(drop)
+    }
+
     /// A user's profile (bio, pronouns, ...) as raw JSON: the shape is unverified, so the caller
     /// picks out what it needs and tolerates anything missing.
     pub async fn user_profile(&self, user: u64, guild: Option<u64>) -> Result<Value, Error> {

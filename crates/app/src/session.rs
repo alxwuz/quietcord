@@ -204,6 +204,35 @@ impl Session {
         self.emit(ui::Update::Voice(None));
     }
 
+    /// The open DM's call button: start, join, or nothing (not a DM, or already in its call).
+    fn call_button(&self) {
+        let b = match (self.guild, self.channel) {
+            (None, Some(c)) => {
+                let mine = matches!(self.voice,
+                    Voice::Joining { channel, .. } | Voice::InCall { channel, .. } if channel == c);
+                match self.store.dm_call(c) {
+                    _ if mine => ui::CallButton::Hidden,
+                    Some(call) if !call.in_call.is_empty() => ui::CallButton::Join,
+                    _ => ui::CallButton::Start,
+                }
+            }
+            _ => ui::CallButton::Hidden,
+        };
+        self.emit(ui::Update::CallButton(b));
+    }
+
+    /// The DM call button: join the running call, or start one and ring the others.
+    fn call_open_dm(&mut self) {
+        let (None, Some(c)) = (self.guild, self.channel) else { return };
+        let running = self.store.dm_call(c).is_some_and(|call| !call.in_call.is_empty());
+        self.join_voice(c);
+        if !running {
+            let rest = self.rest.clone();
+            self.spawn(async move { rest.ring(c).await });
+        }
+        self.call_button();
+    }
+
     fn voice_panel(&self, status: &str, encrypted: bool) {
         let channel = match &self.voice {
             Voice::Idle => return,
@@ -297,8 +326,10 @@ impl Session {
         if !matches!(self.voice, Voice::InCall { call, .. } if call == n) {
             return;
         }
+        // The lock shows only once DAVE really encrypts (Encrypted), not when it is merely negotiated.
         match event {
-            CallEvent::Connected { dave_version } => self.voice_panel("Voice Connected", dave_version > 0),
+            CallEvent::Connected { .. } => self.voice_panel("Voice Connected", false),
+            CallEvent::Encrypted(on) => self.voice_panel("Voice Connected", on),
             CallEvent::Reconnecting => self.voice_panel("Reconnecting…", false),
             _ => {}
         }
@@ -309,6 +340,7 @@ impl Session {
             return; // an earlier call, or we already left
         }
         self.leave_voice();
+        self.call_button();
         let why = match end {
             voice::conn::End::Left => return,
             voice::conn::End::Gone(4014) => "Disconnected from voice.".to_string(),
@@ -401,6 +433,7 @@ impl Session {
         // Found live: sending (and typing) in a read-only channel only failed with a 403.
         self.can_send = self.store.can_send(self.guild, c);
         self.emit(ui::Update::CanSend(self.can_send));
+        self.call_button();
         self.fetch(c, None);
         self.subscribe_members(c, true);
     }
@@ -618,7 +651,11 @@ impl Session {
                 });
             }
             ui::Intent::JoinVoice(c) => self.join_voice(c),
-            ui::Intent::LeaveVoice => self.leave_voice(),
+            ui::Intent::LeaveVoice => {
+                self.leave_voice();
+                self.call_button();
+            }
+            ui::Intent::Call => self.call_open_dm(),
             ui::Intent::CloseProfile => {
                 // Found live: without this the card (and its full-window click-catcher) never closed.
                 self.profile = None;
@@ -701,6 +738,9 @@ impl Session {
             self.on_voice_dispatch(t, d);
         }
         let diffs = self.store.dispatch(t, d);
+        if t.starts_with("CALL_") || t == "VOICE_STATE_UPDATE" {
+            self.call_button();
+        }
         self.forward(&diffs);
         // A message from someone else in the channel being read counts as read.
         // shortcut: assumes the window is focused; milestone 8 gates this on focus.

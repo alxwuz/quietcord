@@ -54,6 +54,12 @@ impl Dave {
         self.version
     }
 
+    /// True once our frames are end-to-end encrypted (DAVE negotiated *and* the MLS group is in place).
+    /// Found live: negotiation alone (dave=1) happens long before the group exists.
+    pub fn is_e2ee(&self) -> bool {
+        self.version > 0 && self.session.as_ref().is_some_and(DaveSession::can_encrypt)
+    }
+
     /// The call's voice privacy code (shown to the user to compare), once the group is established.
     pub fn privacy_code(&self) -> Option<String> {
         self.session.as_ref()?.voice_privacy_code().map(str::to_owned)
