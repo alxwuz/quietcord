@@ -288,17 +288,80 @@ Heartbeat: `{"op":"heartbeat"}` every interval. `cancel` means the user declined
 * A captcha response (`captcha_key` in the body) surfaces as `Error::Captcha`;
   we never try to solve one.
 
-### Voice and DAVE (research before milestone 5)
+### Voice and DAVE (M5 research, 2026-12-07)
 
-Discord rolled out DAVE (end-to-end encryption for audio and video, built on
-MLS) and has reportedly made it mandatory for non-stage voice. Before writing
-voice code:
+Sources: Discord developer docs, voice connections + opcodes pages; the DAVE protocol spec
+(github.com/discord/dave-protocol, `protocol.md`, revision 1.1.4) and daveprotocol.com; the `davey` and
+`rusty-opus` repositories and docs. Items marked *(impl)* come from implementations, not the spec: verify
+against libdave or a capture before relying on them.
 
-* Confirm the current requirement and protocol version.
-* Confirm the required transport encryption (AEAD AES-256-GCM / XChaCha20-Poly1305 RTP-size modes).
-* Evaluate `libdave` (Discord's open-source C++ library) against a Rust MLS implementation (`openmls`), by size and by maintenance.
+**Status.** DAVE is **required**: since early March 2026 every DM, group DM, voice channel and Go Live call
+needs a DAVE-capable client; the voice gateway closes with **4017 "E2EE/DAVE protocol required"** otherwise.
+(Press reports say Stage channels are exempt; the developer docs do not mention Stage.) Voice therefore
+cannot ship without DAVE: there is no useful "transport-only first" step.
 
-Expect milestone 5 to be the largest milestone.
+**Voice gateway (v8).** `wss://<endpoint>?v=8` (endpoint from `VOICE_SERVER_UPDATE`, no scheme; omitting
+`v` or < 4 is rejected). Flow: main gateway op 4 → wait for **both** `VOICE_STATE_UPDATE` (session_id) and
+`VOICE_SERVER_UPDATE` (token, endpoint; never cache) → op 0 Identify `{server_id, user_id, session_id, token,
+max_dave_protocol_version: 1}` → op 8 Hello (`heartbeat_interval`) → op 2 Ready (`ssrc, ip, port, modes`) →
+UDP IP discovery (74-byte packet: type 0x1/0x2, length 70, ssrc, 64-byte address, port; big-endian) →
+op 1 Select Protocol (once per session, else 4006) → op 4 Session Description (`mode`, 32-byte
+`secret_key`, `dave_protocol_version`) → op 5 Speaking (required before audio). v8 heartbeats carry
+`seq_ack` (last `seq` received; -1 if none); op 7 Resume carries `seq_ack`; resume keeps the selected
+protocol. Close codes 4014/4021/4022 mean do not reconnect.
+
+**Transport encryption.** `aead_aes256_gcm_rtpsize` (preferred) and `aead_xchacha20_poly1305_rtpsize`
+(required: always offered); everything else is gone since 2024-11-18. A 32-bit incrementing counter is
+appended after the ciphertext and stripped before decrypting; the RTP header up to and including CSRCs and
+the extension preamble stays clear (SRTP rules, RFC 3711 3.1). *(impl)* AES-GCM nonce = the 4-byte counter
+then 8 zero bytes; AAD = that clear header. **Choice: AES-256-GCM through `ring`**, already compiled for
+TLS, so transport crypto adds no dependency. XChaCha20 is only needed if a server ever stops offering AES.
+RTP: `0x80`, payload type `0x78`, seq/timestamp/ssrc big-endian; Opus 48 kHz stereo 20 ms; send five
+silence frames `F8 FF FE` before stopping.
+
+**DAVE (protocol version 1).** MLS (RFC 9420) ciphersuite 2, `DHKEMP256_AES128GCM_SHA256_P256`, basic
+credentials whose identity is the 8-byte big-endian user id; the voice gateway is the MLS external sender
+(op 25). Opcodes: 11 clients connect, 13 client disconnect, 21 prepare transition, 22 execute transition,
+23 ready for transition, 24 prepare epoch (epoch 1 = new group), 25 external sender*, 26 key package*,
+27 proposals*, 28 commit+welcome*, 29 announce commit*, 30 welcome*, 31 invalid commit/welcome
+(* binary: `[seq u16 BE (server→client only)] opcode u8 payload`). Keys switch only on op 22 (or at once
+for transition id 0); old keys kept 10 s. Media frames: AES-128-GCM per sender, base secret
+`MLS-Exporter("Discord Secure Frames v0", sender id LE, 16)`, ratchet per RFC 9420 9.1; frame =
+ciphertext ‖ 8-byte truncated tag ‖ ULEB128 nonce ‖ ULEB128 clear ranges (none for Opus) ‖ 1-byte
+supplemental size ‖ `FA FA`; generation = top byte of the 32-bit nonce. Opus is fully encrypted; the
+silence frame `F8 FF FE` passes through. Downgrade to version 0 (passthrough) happens when a
+non-DAVE client joins; verification codes come from the epoch authenticator / pairwise scrypt fingerprint.
+
+**DAVE implementation: `davey` (proposed).** Rust, MIT, by Snazzah; 0.2.0 (2026-11-02), active (fixes on
+2026-12-02), ~29k downloads/month, backs the npm/PyPI bindings, tracks libdave closely ("parity with libdave"
+in release notes). Built on openmls 0.8 with **pure RustCrypto** (`openmls_rust_crypto`); its only C option
+(aws-lc) is off by default. API maps 1:1 onto the opcodes above (`DaveSession::new / set_external_sender /
+create_key_package / process_proposals / process_welcome / process_commit / prepare_transition /
+execute_transition / encrypt_opus / decrypt / voice_privacy_code`). Risks: young, thin docs, master ahead of
+the release (pin a version). Alternative, `libdave` (Discord's C++, MIT): authoritative, but a C++ build with
+its own MLS and crypto stack (an OpenSSL/BoringSSL-class dependency), against the "no C toolchain beyond MSVC
+CRT, no OpenSSL" choice made for TLS. Writing DAVE on bare openmls ourselves is the third option: most code,
+most risk, same dependency tree as `davey`.
+
+**Opus: `rusty-opus` (proposed).** Pure Rust (BSD-3-Clause), encoder and decoder (SILK/CELT/hybrid),
+**zero dependencies**, runtime-dispatched SIMD, decoder bit-exact on the RFC 6716/8251 vectors, encoder
+interoperable with libopus (author-reported PEAQ parity except low-rate VoIP mixed content). f32 PCM API;
+bitrate, FEC, DTX, complexity as fields. 1.2.1 (2026-11-23). Alternative: libopus (C, reference quality)
+via a prebuilt static `opus.lib`, avoiding CMake at build time but adding a C artifact to the build.
+
+**Echo cancellation: Windows' own.** Open the capture stream in `AudioCategory_Communications`; on Windows 11
+22540+ `IAcousticEchoCancellationControl` sets the reference render endpoint. No dependency; works only where
+the OS knows the render path (not reliably for USB/Bluetooth headsets, which rarely need it). Noise
+suppression and AGC: the same communications processing where the driver offers it; WebRTC APM only if
+measured need.
+
+**Not yet measured: binary size.** The dependency rule needs each crate's compiled cost. Plan: a throwaway
+crate with quietcord's release profile, built as baseline / + `rusty-opus` / + `davey`, exercising the real
+APIs. Expect `davey` (openmls + P-256 + scrypt + AES/GHASH) to exceed ~1 MB, so it needs the owner's OK.
+
+Order of work once the dependencies are approved: voice gateway + UDP + transport crypto against a fake
+voice server; DAVE session wiring (fake server replays recorded op 25-30 sequences); WASAPI event-driven
+capture/render threads (created on join, joined on leave); UI (join, connected panel, speaking dots).
 
 ## 8. Known unverified items
 
