@@ -1,0 +1,10 @@
+[package]
+name = "voice"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+fastrand = "2.5.0"
+# Already compiled for TLS (rustls' ring provider): transport AES-256-GCM adds no dependency.
+ring = "0.17.14"
