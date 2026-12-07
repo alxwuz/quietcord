@@ -241,6 +241,7 @@ async fn connect(
                     }
                     "RESUMED" => println!("RESUMED"),
                     _ => {
+                        model::trace::save(&t, d.get().as_bytes()); // no-op unless QUIETCORD_TRACE is set
                         let diffs = s.on_dispatch(&t, d.get());
                         if console {
                             diffs.iter().for_each(|d| println!("{d:?}"));
@@ -292,27 +293,10 @@ fn print_tree(store: &store::Store) {
 /// Write READY to `path` for use as a test fixture, with credentials and contact details removed.
 /// Names and IDs of your servers and contacts remain: read the file before sharing it.
 fn dump_ready(path: &str, raw: &str) {
-    fn scrub(v: &mut serde_json::Value) {
-        match v {
-            serde_json::Value::Object(m) => {
-                m.retain(|k, _| {
-                    let k = k.to_ascii_lowercase();
-                    !(k.contains("token")
-                        || k.contains("email")
-                        || k.contains("phone")
-                        || k.contains("password")
-                        || k.contains("secret"))
-                });
-                m.values_mut().for_each(scrub);
-            }
-            serde_json::Value::Array(a) => a.iter_mut().for_each(scrub),
-            _ => {}
-        }
-    }
     let Ok(mut v) = serde_json::from_str::<serde_json::Value>(raw) else {
         return;
     };
-    scrub(&mut v);
+    model::trace::scrub(&mut v);
     match std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default()) {
         Ok(()) => println!("Scrubbed READY written to {path}"),
         Err(e) => eprintln!("could not write {path}: {e}"),

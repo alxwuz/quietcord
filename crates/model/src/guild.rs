@@ -162,6 +162,14 @@ pub struct Channel {
     /// DMs and group DMs only.
     #[serde(default)]
     pub recipients: Vec<Recipient>,
+    /// Deduplicated READY sends ids only; see `Ready::resolve_dm_recipients`.
+    #[serde(default, deserialize_with = "snowflakes")]
+    pub recipient_ids: Vec<u64>,
+}
+
+fn snowflakes<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u64>, D::Error> {
+    let v = Vec::<String>::deserialize(d)?;
+    Ok(v.iter().filter_map(|s| s.parse().ok()).collect())
 }
 
 impl Channel {
@@ -237,10 +245,51 @@ pub struct ReadStateEntry {
     pub mention_count: u32,
 }
 
+/// Verified live (2026-12): without the VERSIONED_READ_STATE / VERSIONED_USER_GUILD_SETTINGS
+/// capability bits, READY sends `read_state` and `user_guild_settings` as bare arrays; with them,
+/// as `{entries, partial, version}`. Both shapes are accepted.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ListOrEntries<T> {
+    List(Vec<T>),
+    Wrapped {
+        #[serde(default = "Vec::new")]
+        entries: Vec<T>,
+    },
+}
+
+impl<T> From<ListOrEntries<T>> for Vec<T> {
+    fn from(v: ListOrEntries<T>) -> Self {
+        match v {
+            ListOrEntries::List(l) | ListOrEntries::Wrapped { entries: l } => l,
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
+#[serde(from = "ListOrEntries<ReadStateEntry>")]
 pub struct ReadState {
-    #[serde(default)]
     pub entries: Vec<ReadStateEntry>,
+}
+
+impl From<ListOrEntries<ReadStateEntry>> for ReadState {
+    fn from(v: ListOrEntries<ReadStateEntry>) -> Self {
+        Self { entries: v.into() }
+    }
+}
+
+/// Parse a READY field on its own: a shape we did not expect hides that one feature (logged
+/// once) instead of failing the whole login. Costs no copy: the field is taken as a borrowed raw slice.
+fn lenient<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let raw = <&serde_json::value::RawValue>::deserialize(d)?;
+    Ok(serde_json::from_str(raw.get()).unwrap_or_else(|e| {
+        eprintln!("READY: skipped a field with an unexpected shape ({e})");
+        T::default()
+    }))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -263,32 +312,66 @@ pub struct GuildSettings {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(from = "ListOrEntries<GuildSettings>")]
 pub struct GuildSettingsList {
-    #[serde(default)]
     pub entries: Vec<GuildSettings>,
 }
 
-/// The parts of READY the store consumes.
+impl From<ListOrEntries<GuildSettings>> for GuildSettingsList {
+    fn from(v: ListOrEntries<GuildSettings>) -> Self {
+        Self { entries: v.into() }
+    }
+}
+
+/// The parts of READY the store consumes. Every field but `user` is parsed leniently.
 #[derive(Debug, Deserialize)]
 pub struct Ready {
     pub user: super::User,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub guilds: Vec<Guild>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub private_channels: Vec<Channel>,
-    #[serde(default)]
+    /// With DEDUPE_USER_OBJECTS, DMs carry `recipient_ids` and the users are listed here once.
+    #[serde(default, deserialize_with = "lenient")]
+    pub users: Vec<Recipient>,
+    #[serde(default, deserialize_with = "lenient")]
     pub read_state: ReadState,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub user_guild_settings: GuildSettingsList,
     /// One list per guild, same order as `guilds`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub merged_members: Vec<Vec<Member>>,
-    /// Friends' presences (some clients get these in READY_SUPPLEMENTAL instead; both are read).
-    #[serde(default)]
+    /// Friends' presences, older shape (not seen live; kept because it costs nothing).
+    #[serde(default, deserialize_with = "lenient")]
     pub presences: Vec<crate::member::PresenceEntry>,
+    /// Verified live: READY itself carries `merged_presences.friends` (with `user_id`).
+    #[serde(default, deserialize_with = "lenient")]
+    pub merged_presences: crate::member::MergedPresences,
     /// This account's sessions; the one with id "all" carries the effective status.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub sessions: Vec<SessionInfo>,
+}
+
+impl Ready {
+    /// Fill each DM's `recipients` from `recipient_ids` + `users` (deduplicated READY).
+    pub fn resolve_dm_recipients(&mut self) {
+        let users = std::mem::take(&mut self.users);
+        for c in &mut self.private_channels {
+            if c.recipients.is_empty() {
+                c.recipients = c
+                    .recipient_ids
+                    .iter()
+                    .map(|id| {
+                        users.iter().find(|u| u.id == *id).cloned().unwrap_or(Recipient {
+                            id: *id,
+                            username: String::new(),
+                            global_name: None,
+                        })
+                    })
+                    .collect();
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -398,7 +481,45 @@ mod tests {
             permission_overwrites: overwrites,
             last_message_id: None,
             recipients: vec![],
+            recipient_ids: vec![],
         }
+    }
+
+    /// The structure of a real user READY (2026-12, capabilities = LAZY_USER_NOTES | DEDUPE_USER_OBJECTS),
+    /// with invented values: bare-array read state and guild settings, deduplicated DM recipients,
+    /// friends' presences in READY's own `merged_presences`.
+    #[test]
+    fn live_ready_shape() {
+        let mut r: Ready = serde_json::from_str(r#"{
+            "user":{"id":"1","username":"me","global_name":null},
+            "users":[{"id":"2","username":"pal","global_name":"Pal","discriminator":"0"}],
+            "guilds":[{"id":"100","name":"G","owner_id":"9","roles":[{"id":"100","permissions":"1024","colors":{}}],"channels":[]}],
+            "private_channels":[{"id":"50","type":1,"recipient_ids":["2"],"last_message_id":"55"},
+                                {"id":"51","type":3,"recipient_ids":["2","3"]}],
+            "read_state":[{"id":"50","last_message_id":"54","mention_count":2,"flags":0,"last_viewed":0}],
+            "user_guild_settings":[{"guild_id":"100","muted":true,"channel_overrides":[{"channel_id":"7","muted":true,"collapsed":false}],"version":3}],
+            "merged_members":[[{"user_id":"1","roles":["100"],"joined_at":"x"}]],
+            "merged_presences":{"friends":[{"user_id":"2","status":"idle","activities":[],"client_status":{}}],"guilds":[[]]},
+            "sessions":[{"session_id":"all","status":"dnd","activities":[],"client_info":{}}]
+        }"#).unwrap();
+        r.resolve_dm_recipients();
+        assert_eq!(r.private_channels[0].title(), "Pal");
+        assert_eq!(r.private_channels[1].recipients.len(), 2, "unknown ids kept");
+        assert_eq!((r.read_state.entries[0].id, r.read_state.entries[0].mention_count), (50, 2));
+        assert!(r.user_guild_settings.entries[0].muted);
+        assert_eq!(r.merged_presences.friends[0].user_id(), Some(2));
+        assert_eq!(r.sessions[0].status, "dnd");
+        // The versioned (wrapped) shape still parses.
+        let w: Ready = serde_json::from_str(
+            r#"{"user":{"id":"1","username":"me"},"read_state":{"entries":[{"id":"5"}],"partial":false,"version":1}}"#,
+        ).unwrap();
+        assert_eq!(w.read_state.entries.len(), 1);
+        // A field with a wrong shape is dropped, not fatal.
+        let bad: Ready = serde_json::from_str(
+            r#"{"user":{"id":"1","username":"me"},"guilds":{"oops":1},"sessions":[{"session_id":"all","status":"idle"}]}"#,
+        ).unwrap();
+        assert!(bad.guilds.is_empty());
+        assert_eq!(bad.sessions[0].status, "idle");
     }
 
     fn ow(id: u64, member: bool, allow: u64, deny: u64) -> Overwrite {

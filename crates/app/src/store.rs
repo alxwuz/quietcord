@@ -240,7 +240,8 @@ fn opt<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> 
 }
 
 impl Store {
-    pub fn apply_ready(&mut self, r: Ready) -> Diff {
+    pub fn apply_ready(&mut self, mut r: Ready) -> Diff {
+        r.resolve_dm_recipients();
         *self = Store {
             me: r.user.id.parse().unwrap_or(0),
             me_name: r
@@ -268,6 +269,7 @@ impl Store {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "online".into());
         self.add_presences(r.presences);
+        self.add_presences(r.merged_presences.friends);
         self.guilds = r.guilds;
         self.dms = r.private_channels;
         self.sort_dms();
