@@ -222,7 +222,17 @@ member search, role colours from gradient roles, mutual servers/friends on the c
   and goes out with the next message as `multipart/form-data` (`payload_json` + `files[0]`). Local limit
   25 MB; Discord enforces the account's real limit (413 is shown as "too large for your account").
 
-Deferred: DM-list avatars, server icons, custom-emoji/sticker images, animated avatars/GIFs (first frame only),
+* **Embeds** (added 2026-12-07) render as cards: colour bar, author (or provider), title (a link when it has an
+  http(s) url), description and field values through the same safe markdown as messages, footer. Image-only
+  embeds make no card; their image is the row's one thumbnail, as before.
+* **Server icons** (added 2026-12-07) use the same path: the rail asks for `icons/{id}/{hash}.png?size=96`
+  when a button is created; initials show until it arrives.
+* **Reactions** are chips that toggle that exact emoji (`Emoji::api_key`: unicode, or `name:id`).
+  Custom emoji show as `:name:`; there is no emoji picker (the bar's button adds 👍).
+* **Profile card** also opens from a message author (avatar or name); for someone not in the loaded
+  member list it shows the author object and, for friends, their presence.
+
+Deferred: DM-list avatars, custom-emoji/sticker images, an emoji picker, animated avatars/GIFs (first frame only),
 drag-and-drop and paste of files, more than one file per message, upload progress.
 
 ## 7. Protocol notes
@@ -292,18 +302,32 @@ Expect milestone 5 to be the largest milestone.
 
 ## 8. Known unverified items
 
+Checked against a real account from a home connection on 2026-12-07 (Windows 11, 10 servers, 40 DMs).
+`QUIETCORD_TRACE=<dir>` saves the first payloads of each gateway event / REST route (scrubbed) for checks
+like these; `cargo run -p model --example parse_ready -- <dump>` parses a READY dump offline.
+
+### Verified live (2026-12-07)
+
+| Item | Finding |
+|---|---|
+| Remote-auth (QR) login | Works end to end from a home IP (the 403 was the cloud IP). |
+| READY shape | With our capabilities (`LAZY_USER_NOTES \| DEDUPE_USER_OBJECTS`), `read_state` and `user_guild_settings` are **bare arrays** (the `{entries}` form needs the VERSIONED_* bits). This made the whole READY fail to parse; both forms are now accepted and every READY field but `user` is parsed leniently. Guilds are flat (`name`, `owner_id`, `icon` top-level, no `properties`). DMs carry `recipient_ids` + a top-level `users` list. Friends' presences are in READY's own `merged_presences.friends` (`user_id`, no top-level `presences`). `sessions[].status` as expected. |
+| `ack` body `{"token":null}` | 200, echoed as `MESSAGE_ACK`. Found: `last_message_id` is not rewound when the newest message is deleted, so we ack the newer of it and the newest fetched message. |
+| Op 37 and `GUILD_MEMBER_LIST_UPDATE` | SYNC and INVALIDATE seen; members carry `user`, `nick`, `roles`, nested `presence`. Member list renders and scrolls. |
+| `PRESENCE_UPDATE` | `user: {id}` + `guild_id` for guild members, as parsed. DM status dots correct. |
+| `GET /users/{id}/profile` | 200; `user_profile.bio` / `.pronouns` present as read. |
+| Upload by direct multipart | Works for a user account (1.5 MB JPEG); no need for the cloud-upload flow yet. |
+| Media proxy `width`/`height`, WebP via WIC (Windows 11) | Thumbnails load; `images-ext-*.discordapp.net` embeds return WebP and decode. |
+| Message shapes, reactions | `MESSAGE_CREATE/DELETE`, `MESSAGE_REACTION_ADD/REMOVE` parse; reaction toggles return 204. |
+| Fonts | ↩ and 🗑 rendered as nothing on a real machine (👍 renders); reply, edit and delete are now drawn as paths (`Icons` in `app.slint`). |
+
+### Still unverified
+
 | Item | Risk | Action |
 |---|---|---|
-| `CLIENT_BUILD_NUMBER` and versions in `model/src/props.rs` | Stale values are an anti-abuse signal | Refresh from the current official client before each release |
-| `capabilities` bit meanings | READY shape differs from what milestone 2 parses | Verify against a real READY when milestone 2 starts |
-| Remote-auth protocol | Unofficial; could change | Integration test covers our side; the live server returned 403 from a cloud IP, so it must be tested from a home connection |
-| Fixtures in `crates/gateway/tests/fixtures` | Synthetic | Replace with scrubbed real recordings (`QUIETCORD_DUMP_READY=<file> quietcord console`) |
-| READY shape for guilds, channels, `read_state`, `user_guild_settings`, `merged_members` | Taken from community docs (Userdoccers), unverified live; unknown fields are ignored and missing ones default, so a mismatch hides a feature rather than breaking login | Verify against a real READY dump |
-| Permission algorithm | Follows Discord's documented order; unit-tested, not tested against a real server's visibility | Compare visible channels with the official client |
-| `ack` body (`{"token":null}`) and other user-only endpoints | From community docs; unverified | Verify on a real account |
-| Message JSON shapes (`MESSAGE_CREATE/UPDATE`, reactions, typing `member`) | Taken from docs; every field defaults, so a mismatch drops a feature, not a message | Verify with a real session |
-| Message list scrolling (stick-to-bottom, keep position after prepend, hover action bar) | Verified only in the headless software renderer and CI screenshot | Try on a real machine with real data |
-| Op 37 subscription shape and `GUILD_MEMBER_LIST_UPDATE` ops, READY `presences`/`sessions`, READY_SUPPLEMENTAL `merged_presences` | From community docs; unverified | Verify with a real session; the parser skips unknown ops and defaults missing fields |
-| `GET /users/{id}/profile` response shape | Unverified; only bio/pronouns are read, anything missing is skipped | Verify on a real account |
-| Upload by direct multipart for user accounts (the official client uploads to cloud URLs from `POST /channels/{id}/attachments`) | Unverified | Send a file from a real account |
-| Media proxy accepts `width`/`height` on attachment `proxy_url`s; WebP decodes via WIC on Windows 10 | Unverified | Check thumbnails on a real account and on Windows 10 |
+| `CLIENT_BUILD_NUMBER` and versions in `model/src/props.rs` | `400000` is a placeholder; stale values are an anti-abuse signal | Refresh from the current official client before a release |
+| Fixtures in `crates/gateway/tests/fixtures` | Synthetic | Real READY dumps hold private data (names, ids, DMs); the `live_ready_shape` test copies the verified structure with invented values instead |
+| Permission algorithm | Found live: channels you can see under a category you cannot see were dropped with the category (20 in one server); now listed under its header, like the official client. Read-only channels are still only caught by the server's 403 | Compare visible channels with the official client per server |
+| Message list scrolling on long sessions | Basic use fine on real data | Watch for drift in long scroll-back |
+| WebP via WIC on Windows 10 | Only Windows 11 checked | Check on Windows 10 |
+| `MESSAGE_UPDATE`, typing `member` shape | Not captured in the trace session | Check with the trace on |

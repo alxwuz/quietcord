@@ -11,6 +11,7 @@ pub mod guild;
 pub mod member;
 pub mod message;
 pub mod props;
+pub mod trace;
 
 /// Gateway opcodes (main gateway, API v9).
 pub mod op {

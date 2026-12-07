@@ -77,6 +77,8 @@ pub struct Session {
     ack_due: Option<Instant>,
     auto_open: Option<u64>,
     image_jobs: Arc<tokio::sync::Semaphore>,
+    /// What `refresh` last sent.
+    shown: std::cell::RefCell<Option<Shown>>,
 }
 
 pub fn describe(e: &rest::Error) -> String {
@@ -90,6 +92,16 @@ pub fn describe(e: &rest::Error) -> String {
         rest::Error::Status(c, _) => format!("Discord refused the request ({c})."),
         rest::Error::Http(_) => "Network error. Check your connection.".into(),
     }
+}
+
+/// The sidebar as last sent to the UI, so `refresh` can skip what did not change.
+#[derive(PartialEq)]
+struct Shown {
+    guild: Option<u64>,
+    guilds: Vec<ui::GuildRow>,
+    title: String,
+    rows: Vec<ui::ChannelRow>,
+    selected: Option<u64>,
 }
 
 impl Session {
@@ -117,6 +129,7 @@ impl Session {
             ack_due: None,
             auto_open,
             image_jobs: Arc::new(tokio::sync::Semaphore::new(IMAGE_JOBS)),
+            shown: std::cell::RefCell::new(None),
         };
         (s, rx)
     }
@@ -131,15 +144,40 @@ impl Session {
         self.emit(ui::Update::Status(t.into()));
     }
 
+    /// Push the server rail and channel list to the UI: only the parts that differ from what was
+    /// last sent, as one `Batch` (one wake-up of the UI thread). Measured live: most dispatches that
+    /// reach here (an unread in an already-unread or muted channel, ...) change nothing visible,
+    /// and each of the three separate updates sent before woke the UI thread.
     pub fn refresh(&self) {
         let (title, rows) = view::channel_rows(&self.store, self.guild);
-        self.emit(ui::Update::SelectedGuild(self.guild));
-        self.emit(ui::Update::Guilds(view::guild_rows(&self.store)));
-        self.emit(ui::Update::Channels {
+        let now = Shown {
+            guild: self.guild,
+            guilds: view::guild_rows(&self.store),
             title,
             rows,
             selected: self.channel,
-        });
+        };
+        let mut shown = self.shown.borrow_mut();
+        let prev = shown.as_ref();
+        let mut batch = vec![];
+        if prev.is_none_or(|p| p.guild != now.guild || p.guilds != now.guilds) {
+            // SelectedGuild must come first: Guilds reads the selection.
+            batch.push(ui::Update::SelectedGuild(now.guild));
+            batch.push(ui::Update::Guilds(now.guilds.clone()));
+        }
+        if prev.is_none_or(|p| p.title != now.title || p.rows != now.rows || p.selected != now.selected)
+        {
+            batch.push(ui::Update::Channels {
+                title: now.title.clone(),
+                rows: now.rows.clone(),
+                selected: now.selected,
+            });
+        }
+        *shown = Some(now);
+        drop(shown);
+        if !batch.is_empty() {
+            self.emit(ui::Update::Batch(batch));
+        }
     }
 
     pub fn on_ready(&mut self, r: Ready) {
@@ -309,18 +347,19 @@ impl Session {
                 let rest = self.rest.clone();
                 self.spawn(async move { rest.delete_message(channel, id).await });
             }
-            ui::Intent::React(id) => {
+            ui::Intent::React { id, emoji } => {
                 let Some(channel) = self.channel else { return };
+                let emoji = emoji.unwrap_or_else(|| REACTION.to_owned());
                 let mine = self.store.open_channel().and_then(|o| {
                     let m = &o.entries.iter().find(|e| e.msg.id == id)?.msg;
                     m.reactions
                         .iter()
-                        .find(|r| r.emoji.name.as_deref() == Some(REACTION))
+                        .find(|r| r.emoji.api_key().as_deref() == Some(emoji.as_str()))
                         .map(|r| r.me)
                 });
                 let rest = self.rest.clone();
                 self.spawn(
-                    async move { rest.react(channel, id, REACTION, mine != Some(true)).await },
+                    async move { rest.react(channel, id, &emoji, mine != Some(true)).await },
                 );
             }
             ui::Intent::Discard(key) => {
@@ -400,7 +439,11 @@ impl Session {
                     let _ = done.send(Done::Profile { user, about });
                 });
             }
-            ui::Intent::CloseProfile => self.profile = None,
+            ui::Intent::CloseProfile => {
+                // Found live: without this the card (and its full-window click-catcher) never closed.
+                self.profile = None;
+                self.emit(ui::Update::Profile(None));
+            }
         }
     }
 
@@ -452,13 +495,19 @@ impl Session {
         }
     }
 
+    /// Verified live: a channel's `last_message_id` is not rewound when its newest message is
+    /// deleted, so it can be newer than anything history returns. Acking only the newest fetched
+    /// message then leaves the channel unread forever; ack the newer of the two (as the official
+    /// client does), also when the fetched page is empty.
     fn ack_if_unread(&self, channel: u64, newest: Option<u64>) {
-        let Some(id) = newest else { return };
-        let unread = self
-            .store
-            .channel(self.guild, channel)
-            .map(|c| self.store.unread(c));
-        if unread.is_some_and(|u| u.unread || u.mentions > 0) {
+        let Some(c) = self.store.channel(self.guild, channel) else {
+            return;
+        };
+        let Some(id) = newest.max(c.last_message_id) else {
+            return;
+        };
+        let u = self.store.unread(c);
+        if u.unread || u.mentions > 0 {
             let rest = self.rest.clone();
             self.spawn(async move { rest.ack(channel, id).await });
         }
@@ -646,6 +695,74 @@ mod tests {
                 rows.splice(0..0, r);
             }
         }
+    }
+
+    /// Measured live: most sidebar refreshes changed nothing visible, and each sent three updates
+    /// (three UI wake-ups). Now: nothing when nothing changed, one batch when something did.
+    #[tokio::test(flavor = "current_thread")]
+    async fn refresh_sends_only_changes_in_one_batch() {
+        let (base, _log) = stub();
+        let tls = crate::tls().unwrap();
+        let rest = Rest::new(&base, (*tls).clone(), Some("t".into())).unwrap();
+        let updates = Arc::new(Mutex::new(Vec::<Update>::new()));
+        let u = updates.clone();
+        let (gw, _gw_rx) = mpsc::unbounded_channel();
+        let (mut s, _done) =
+            Session::new(rest, gw, Some(Arc::new(move |x| u.lock().unwrap().push(x))));
+        s.on_ready(ready());
+        s.on_intent(ui::Intent::SelectGuild(Some(100)));
+        updates.lock().unwrap().clear();
+
+        // Channel 11 is already unread: another message there changes no visible row.
+        s.on_dispatch(
+            "MESSAGE_CREATE",
+            r#"{"id":"1001","channel_id":"11","guild_id":"100","author":{"id":"5","username":"al"},"content":"x"}"#,
+        );
+        assert!(updates.lock().unwrap().is_empty(), "{:?}", updates.lock().unwrap());
+
+        // A mention changes the badge: exactly one wake-up carrying both lists.
+        s.on_dispatch(
+            "MESSAGE_CREATE",
+            r#"{"id":"1002","channel_id":"11","guild_id":"100","author":{"id":"5","username":"al"},"content":"<@1>","mentions":[{"id":"1","username":"me"}]}"#,
+        );
+        let ups = updates.lock().unwrap().clone();
+        assert_eq!(ups.len(), 1, "{ups:?}");
+        let Update::Batch(b) = &ups[0] else { panic!("{ups:?}") };
+        assert!(b.iter().any(|u| matches!(u, Update::Guilds(_))));
+        assert!(b.iter().any(|u| matches!(u, Update::Channels { .. })));
+    }
+
+    /// Found live: the newest message was deleted, so `last_message_id` (1200) is newer than
+    /// anything history returns (1000). The ack must name 1200, or the badge never clears.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ack_covers_last_message_id_newer_than_history() {
+        let (base, log) = stub();
+        let tls = crate::tls().unwrap();
+        let rest = Rest::new(&base, (*tls).clone(), Some("t".into())).unwrap();
+        let (gw, _gw_rx) = mpsc::unbounded_channel();
+        let (mut s, mut done) = Session::new(rest, gw, None);
+        let mut r = ready();
+        r.guilds[0].channels[0].last_message_id = Some(1200);
+        s.on_ready(r);
+        s.on_intent(ui::Intent::SelectGuild(Some(100)));
+        s.on_intent(ui::Intent::SelectChannel(11));
+        let d = done.recv().await.unwrap();
+        s.on_done(d);
+        for _ in 0..200 {
+            if log.lock().unwrap().iter().any(|l| l.contains("/ack")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let acks: Vec<String> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains("/ack"))
+            .cloned()
+            .collect();
+        assert_eq!(acks.len(), 1, "{acks:?}");
+        assert!(acks[0].starts_with("POST /channels/11/messages/1200/ack"), "{acks:?}");
     }
 
     #[tokio::test(flavor = "current_thread")]

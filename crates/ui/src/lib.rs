@@ -20,6 +20,8 @@ pub struct GuildRow {
     pub name: String,
     pub unread: bool,
     pub mentions: u32,
+    /// Icon image URL, or empty (the initials are shown).
+    pub icon: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,13 +117,42 @@ pub struct MessageRow {
     /// One-line preview of the message replied to, or empty.
     pub reply: String,
     pub extras: String,
-    pub reactions: String,
+    pub embeds: Vec<EmbedCard>,
+    pub reactions: Vec<ReactionChip>,
+    pub author_id: u64,
     pub state: SendState,
     pub edited: bool,
     pub own: bool,
     /// Image URL of the author's picture, or empty.
     pub avatar: String,
     pub thumb: Option<Thumb>,
+}
+
+/// The text of one embed (its image, if any, is the row's `thumb`). Markdown fields are already
+/// in the restricted form `StyledText` takes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EmbedCard {
+    /// RGB side bar, `None` = the default grey.
+    pub color: Option<u32>,
+    pub author: String,
+    pub title: String,
+    /// What clicking the title opens (http(s) only; checked again before opening).
+    pub url: String,
+    pub body: String,
+    /// (name, markdown value)
+    pub fields: Vec<(String, String)>,
+    pub footer: String,
+}
+
+/// One reaction under a message; clicking it toggles your own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReactionChip {
+    /// The emoji, or `:name:` for a custom one.
+    pub label: String,
+    pub count: u32,
+    pub me: bool,
+    /// What the reaction endpoints take (`Emoji::api_key`).
+    pub key: String,
 }
 
 /// An image shown in a message (the first image attachment or embed image).
@@ -173,6 +204,8 @@ pub enum Update {
     },
     /// Which guild button is highlighted; `None` = the DM home button.
     SelectedGuild(Option<u64>),
+    /// Several updates applied in order with one wake-up of the UI thread.
+    Batch(Vec<Update>),
     Status(String),
     /// A requested image as (width, height, RGBA bytes); `None` if it could not be loaded.
     Image {
@@ -196,8 +229,8 @@ pub enum Intent {
         text: String,
     },
     Delete(u64),
-    /// Toggle the default reaction on a message.
-    React(u64),
+    /// Toggle a reaction on a message: `None` = the default one (the bar's button).
+    React { id: u64, emoji: Option<String> },
     /// Remove a failed local message by its nonce.
     Discard(String),
     LoadOlder,
@@ -283,6 +316,13 @@ fn image_arrived(w: &MainWindow, url: String, pixels: Option<(u32, u32, Vec<u8>)
     }
     if let Some(m) = IDS.with(|i| i.borrow().members.clone()) {
         m.set_avatar(&url, &img);
+    }
+    let guilds = w.get_guilds();
+    for i in 0..guilds.row_count() {
+        if let Some(mut g) = guilds.row_data(i).filter(|g| g.icon_url == url) {
+            g.icon = img.clone();
+            guilds.set_row_data(i, g);
+        }
     }
     let mut p = w.get_profile();
     if p.avatar_url == url {
@@ -439,7 +479,9 @@ struct Meta {
     key: String,
     raw: String,
     author: String,
+    author_id: u64,
     own: bool,
+    reactions: Vec<String>,
 }
 
 #[derive(Default)]
@@ -461,6 +503,36 @@ struct Ids {
 
 thread_local! { static IDS: RefCell<Ids> = RefCell::default(); }
 
+fn styled(md: &str) -> slint::StyledText {
+    slint::StyledText::from_markdown(md).unwrap_or_else(|_| slint::StyledText::from_plain_text(md))
+}
+
+fn embed_item(e: &EmbedCard) -> EmbedItem {
+    EmbedItem {
+        has_color: e.color.is_some(),
+        color: slint::Color::from_rgb_u8(
+            (e.color.unwrap_or(0) >> 16) as u8,
+            (e.color.unwrap_or(0) >> 8) as u8,
+            e.color.unwrap_or(0) as u8,
+        ),
+        author: e.author.as_str().into(),
+        title: e.title.as_str().into(),
+        url: e.url.as_str().into(),
+        body: styled(&e.body),
+        has_body: !e.body.is_empty(),
+        fields: slint::ModelRc::new(slint::VecModel::from(
+            e.fields
+                .iter()
+                .map(|(n, v)| EmbedFieldItem {
+                    name: n.as_str().into(),
+                    value: styled(v),
+                })
+                .collect::<Vec<_>>(),
+        )),
+        footer: e.footer.as_str().into(),
+    }
+}
+
 fn item(r: &MessageRow) -> MessageItem {
     let body = slint::StyledText::from_markdown(&r.body)
         .unwrap_or_else(|_| slint::StyledText::from_plain_text(&r.plain));
@@ -470,7 +542,19 @@ fn item(r: &MessageRow) -> MessageItem {
         body,
         reply: r.reply.as_str().into(),
         extras: r.extras.as_str().into(),
-        reactions: r.reactions.as_str().into(),
+        embeds: slint::ModelRc::new(slint::VecModel::from(
+            r.embeds.iter().map(embed_item).collect::<Vec<_>>(),
+        )),
+        reactions: slint::ModelRc::new(slint::VecModel::from(
+            r.reactions
+                .iter()
+                .map(|c| ReactionItem {
+                    label: c.label.as_str().into(),
+                    count: c.count as i32,
+                    me: c.me,
+                })
+                .collect::<Vec<_>>(),
+        )),
         state: r.state as i32,
         edited: r.edited,
         own: r.own,
@@ -500,7 +584,9 @@ fn meta(r: &MessageRow) -> Meta {
         key: r.key.clone(),
         raw: r.raw.clone(),
         author: r.author.clone(),
+        author_id: r.author_id,
         own: r.own,
+        reactions: r.reactions.iter().map(|c| c.key.clone()).collect(),
     }
 }
 
@@ -633,6 +719,8 @@ fn apply(w: &MainWindow, u: Update) {
                     unread: g.unread,
                     mentions: g.mentions as i32,
                     selected: Some(g.id) == sel,
+                    icon: cached(&g.icon),
+                    icon_url: g.icon.as_str().into(),
                 })
                 .collect();
             IDS.with(|i| i.borrow_mut().guilds = rows.iter().map(|g| g.id).collect());
@@ -672,6 +760,7 @@ fn apply(w: &MainWindow, u: Update) {
             IDS.with(|i| i.borrow_mut().selected_guild = g);
             w.set_home_selected(g.is_none());
         }
+        Update::Batch(list) => list.into_iter().for_each(|u| apply(w, u)),
         Update::Status(s) => w.set_status(s.into()),
         Update::Image { url, pixels } => image_arrived(w, url, pixels),
     }
@@ -862,7 +951,26 @@ fn wire(w: &MainWindow, on_intent: Rc<dyn Fn(Intent)>) {
     let (f, r) = (on_intent.clone(), row.clone());
     w.on_row_react(move |i| {
         if let Some((id, ..)) = r(i).filter(|m| m.0 != 0) {
-            f(Intent::React(id));
+            f(Intent::React { id, emoji: None });
+        }
+    });
+    let f = on_intent.clone();
+    w.on_row_react_chip(move |i, chip| {
+        let hit = IDS.with(|s| {
+            let s = s.borrow();
+            let m = s.metas.get(usize::try_from(i).ok()?)?;
+            let key = m.reactions.get(usize::try_from(chip).ok()?)?.clone();
+            (m.id != 0).then_some((m.id, key))
+        });
+        if let Some((id, key)) = hit {
+            f(Intent::React { id, emoji: Some(key) });
+        }
+    });
+    let f = on_intent.clone();
+    w.on_row_profile(move |i| {
+        let user = IDS.with(|s| s.borrow().metas.get(usize::try_from(i).ok()?).map(|m| m.author_id));
+        if let Some(u) = user.filter(|u| *u != 0) {
+            f(Intent::OpenProfile(u));
         }
     });
     let (f, r) = (on_intent.clone(), row);

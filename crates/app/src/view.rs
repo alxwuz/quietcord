@@ -80,9 +80,16 @@ pub fn guild_rows(s: &Store) -> Vec<GuildRow> {
                 name: g.name().to_owned(),
                 unread: u.unread,
                 mentions: u.mentions,
+                icon: guild_icon_url(g.id, g.icon()),
             }
         })
         .collect()
+}
+
+/// Server icon at 96 px (48 logical px at up to 2x). Animated (`a_`) icons come as their first frame.
+fn guild_icon_url(id: u64, hash: Option<&str>) -> String {
+    hash.map(|h| format!("{}/icons/{id}/{h}.png?size=96", cdn()))
+        .unwrap_or_default()
 }
 
 /// Sidebar title and rows for a guild, or for the DM list when `guild` is `None`.
@@ -151,14 +158,64 @@ fn size(bytes: u64) -> String {
     }
 }
 
-fn reaction(r: &Reaction) -> String {
+/// A clickable chip. Custom emoji show as `:name:` (their images are not loaded yet).
+fn reaction(r: &Reaction) -> Option<ui::ReactionChip> {
     let e = &r.emoji;
-    let name = match (&e.name, e.id) {
+    let label = match (&e.name, e.id) {
         (Some(n), None) => n.clone(),
         (Some(n), Some(_)) => format!(":{n}:"),
-        _ => "?".into(),
+        _ => return None,
     };
-    format!("{name} {}{}", r.count, if r.me { " (you)" } else { "" })
+    Some(ui::ReactionChip {
+        label,
+        count: r.count,
+        me: r.me,
+        key: e.api_key()?,
+    })
+}
+
+/// The text parts of an embed as a card; `None` for image/video-only embeds (the thumbnail shows them).
+/// Long texts are cut like the official client's limits (256 title, 4096 description, 25 fields).
+fn embed_card(
+    e: &model::message::Embed,
+    names: &dyn Fn(Kind, u64) -> Option<String>,
+) -> Option<ui::EmbedCard> {
+    let cut = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+    let author = e
+        .author
+        .as_ref()
+        .or(e.provider.as_ref())
+        .map(|a| cut(&a.name, 256))
+        .unwrap_or_default();
+    let title = e.title.as_deref().map(|t| cut(t, 256)).unwrap_or_default();
+    let body = e
+        .description
+        .as_deref()
+        .map(|d| markdown::render(&cut(d, 4096), names))
+        .unwrap_or_default();
+    let fields: Vec<(String, String)> = e
+        .fields
+        .iter()
+        .take(25)
+        .map(|f| (cut(&f.name, 256), markdown::render(&cut(&f.value, 1024), names)))
+        .collect();
+    let footer = e.footer.as_ref().map(|f| cut(&f.name, 2048)).unwrap_or_default();
+    if author.is_empty() && title.is_empty() && body.is_empty() && fields.is_empty() && footer.is_empty() {
+        return None;
+    }
+    Some(ui::EmbedCard {
+        color: e.color.filter(|c| *c != 0),
+        author,
+        title,
+        url: e
+            .url
+            .clone()
+            .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+            .unwrap_or_default(),
+        body,
+        fields,
+        footer,
+    })
 }
 
 fn reply_preview(m: &Message) -> String {
@@ -183,22 +240,27 @@ pub fn message_row(s: &Store, guild: Option<u64>, e: &Entry) -> ui::MessageRow {
             Kind::Role => guild.and_then(|g| s.role_name(g, id)).map(str::to_owned),
         }
     };
-    let mut extras: Vec<String> = m
+    let system = m.system_text();
+    let extras: Vec<String> = m
         .attachments
         .iter()
         .map(|a| format!("📎 {} ({})", a.filename, size(a.size)))
         .collect();
-    extras.extend(m.embeds.iter().filter_map(|e| {
-        let t = e.title.as_deref().or(e.description.as_deref())?;
-        Some(format!("▸ {}", t.chars().take(120).collect::<String>()))
-    }));
+    let embeds = m
+        .embeds
+        .iter()
+        .filter_map(|e| embed_card(e, &names))
+        .collect();
     ui::MessageRow {
         id: m.id,
         key: e.nonce.clone().unwrap_or_default(),
         author: m.author.display_name().to_owned(),
         time: clock::short(&m.timestamp),
-        body: markdown::render(&m.content, &names),
-        plain: markdown::plain(&m.content),
+        body: match &system {
+            Some(t) => markdown::italic(t),
+            None => markdown::render(&m.content, &names),
+        },
+        plain: system.clone().unwrap_or_else(|| markdown::plain(&m.content)),
         raw: m.content.clone(),
         reply: m
             .referenced_message
@@ -206,19 +268,17 @@ pub fn message_row(s: &Store, guild: Option<u64>, e: &Entry) -> ui::MessageRow {
             .map(reply_preview)
             .unwrap_or_default(),
         extras: extras.join("\n"),
-        reactions: m
-            .reactions
-            .iter()
-            .map(reaction)
-            .collect::<Vec<_>>()
-            .join("  ·  "),
+        embeds,
+        reactions: m.reactions.iter().filter_map(reaction).collect(),
+        author_id: m.author.id,
         state: match e.state {
             SendState::Sent => ui::SendState::Sent,
             SendState::Sending => ui::SendState::Sending,
             SendState::Failed => ui::SendState::Failed,
         },
         edited: m.edited_timestamp.is_some(),
-        own: m.author.id == s.me,
+        // System messages cannot be edited, so they get no own-message actions.
+        own: m.author.id == s.me && system.is_none(),
         avatar: avatar_url(&m.author, 64),
         thumb: thumb(m),
     }
@@ -315,7 +375,9 @@ pub fn profile(
             .values()
             .find_map(|it| it.member.as_ref().filter(|m| m.user.id == user))
     });
-    let m = listed?;
+    let Some(m) = listed else {
+        return author_profile(s, user, about);
+    };
     let roles: Vec<&str> = guild
         .map(|g| m.roles.iter().filter_map(|r| s.role_name(g, *r)).collect())
         .unwrap_or_default();
@@ -327,6 +389,32 @@ pub fn profile(
         roles: roles.join(", "),
         about: about.unwrap_or_default(),
         avatar: avatar_url(&m.user, 128),
+    })
+}
+
+/// Card for someone not in the loaded member list (a message author, a DM partner): what the
+/// open channel's messages say about them, plus their presence if they are a friend.
+fn author_profile(s: &Store, user: u64, about: Option<String>) -> Option<ui::ProfileRow> {
+    let a = s.open_channel()?.entries.iter().find_map(|e| {
+        let m = &e.msg;
+        if m.author.id == user {
+            Some(&m.author)
+        } else {
+            m.referenced_message
+                .as_deref()
+                .map(|r| &r.author)
+                .filter(|a| a.id == user)
+        }
+    })?;
+    let p = s.presence(user);
+    Some(ui::ProfileRow {
+        name: a.display_name().to_owned(),
+        username: a.username.clone(),
+        status: status(p.map_or(Status::Offline, |p| p.status)),
+        activity: p.and_then(|p| p.activity_line()).unwrap_or_default(),
+        roles: String::new(),
+        about: about.unwrap_or_default(),
+        avatar: avatar_url(a, 128),
     })
 }
 
@@ -389,7 +477,8 @@ mod tests {
                 id: 100,
                 name: "G".into(),
                 unread: true,
-                mentions: 3
+                mentions: 3,
+                icon: String::new(),
             }]
         );
         let (title, rows) = channel_rows(&s, Some(100));
@@ -443,6 +532,28 @@ mod tests {
             None,
             "no proxy copy: never fetch the third-party original"
         );
+    }
+
+    /// Shapes as seen live: rich embeds with author/fields/footer; image-only embeds make no card.
+    #[test]
+    fn embed_cards() {
+        let e: Vec<model::message::Embed> = serde_json::from_value(serde_json::json!([
+            {"type":"rich","title":"Match *1*","url":"https://x.gg/m/1","color":5793266,
+             "description":"Score **3-1**","author":{"name":"Bot","icon_url":"i"},
+             "fields":[{"name":"Map","value":"Dust","inline":true}],"footer":{"text":"today"}},
+            {"type":"article","title":"News","provider":{"name":"Site"},"url":"javascript:alert(1)"},
+            {"type":"image","url":"https://i.gg/a.png","thumbnail":{"url":"u","proxy_url":"p","width":1,"height":1}}
+        ]))
+        .unwrap();
+        let none = |_: Kind, _: u64| None;
+        let c = embed_card(&e[0], &none).unwrap();
+        assert_eq!((c.color, c.author.as_str(), c.title.as_str()), (Some(5793266), "Bot", "Match *1*"));
+        assert_eq!((c.url.as_str(), c.footer.as_str()), ("https://x.gg/m/1", "today"));
+        assert!(c.body.contains("**3"), "description is rendered markdown: {}", c.body);
+        assert_eq!(c.fields[0].0, "Map");
+        let a = embed_card(&e[1], &none).unwrap();
+        assert_eq!((a.author.as_str(), a.url.as_str()), ("Site", ""), "provider as author; non-http url dropped");
+        assert!(embed_card(&e[2], &none).is_none());
     }
 
     #[test]

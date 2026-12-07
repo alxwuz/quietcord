@@ -148,6 +148,15 @@ impl Rest {
     /// Fails past `max` bytes so a hostile URL cannot exhaust memory.
     pub async fn media(&self, url: &str, max: usize) -> Result<Vec<u8>, Error> {
         let mut res = self.0.http.get(url).send().await?;
+        if model::trace::enabled() {
+            let host = url.split('?').next().unwrap_or(url);
+            eprintln!(
+                "[trace] media {host}{} -> {} {:?}",
+                if url.contains('?') { "?…" } else { "" },
+                res.status().as_u16(),
+                res.headers().get(header::CONTENT_TYPE)
+            );
+        }
         if !res.status().is_success() {
             return Err(Error::Status(res.status().as_u16(), String::new()));
         }
@@ -286,6 +295,7 @@ impl Rest {
             };
             let retry_header = hdr("retry-after").and_then(|v| v.parse::<f64>().ok());
             let bytes = res.bytes().await?.to_vec();
+            model::trace::rest(&route, status.as_u16(), &bytes);
             {
                 let mut l = inner.limiter.lock().unwrap();
                 l.update(&route, Instant::now(), &learned);

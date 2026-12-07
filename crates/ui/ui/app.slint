@@ -16,7 +16,7 @@ global Theme {
     out property <color> danger: #f23f42;
 }
 
-export struct GuildItem { name: string, initial: string, unread: bool, mentions: int, selected: bool }
+export struct GuildItem { name: string, initial: string, unread: bool, mentions: int, selected: bool, icon: image, icon-url: string }
 // kind: 0 category header, 1 text-like, 2 voice, 3 direct message
 // status: -1 none, 0 offline, 1 online, 2 idle, 3 do not disturb
 export struct ChannelItem { title: string, kind: int, unread: bool, mentions: int, selected: bool, status: int }
@@ -49,11 +49,34 @@ global Names {
     }
 }
 
+export struct ReactionItem { label: string, count: int, me: bool }
+export struct EmbedFieldItem { name: string, value: styled-text }
+export struct EmbedItem {
+    has-color: bool, color: color, author: string, title: string, url: string,
+    body: styled-text, has-body: bool, fields: [EmbedFieldItem], footer: string,
+}
+
+// Icons are drawn as paths (24×24 view box), not font glyphs: arrows like ↩ are missing from
+// Segoe UI and rendered as nothing on a real machine.
+global Icons {
+    out property <string> reply: "M10 9V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z";
+    out property <string> edit: "M3 17.25V21h3.75L17.8 9.94l-3.75-3.75L3 17.25zM20.7 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z";
+    out property <string> delete: "M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z";
+}
+
+component Icon inherits Path {
+    width: 16px;
+    height: 16px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: Theme.text;
+}
+
 // state: 0 sent, 1 sending, 2 failed
 // Images are loaded only for rows on screen: a row asks for its `*-url`s while their image is empty.
 export struct MessageItem {
     author: string, time: string, body: styled-text, reply: string,
-    extras: string, reactions: string, state: int, edited: bool, own: bool,
+    extras: string, embeds: [EmbedItem], reactions: [ReactionItem], state: int, edited: bool, own: bool,
     avatar: image, avatar-url: string,
     thumb: image, thumb-url: string, thumb-open: string, thumb-w: length, thumb-h: length,
 }
@@ -80,6 +103,12 @@ component Badge inherits Rectangle {
 component GuildButton inherits Rectangle {
     in property <GuildItem> item;
     callback clicked;
+    callback need-image(string, int, int);
+    function want() {
+        if item.icon-url != "" && item.icon.width == 0 { root.need-image(item.icon-url, round(48px / 1phx), round(48px / 1phx)); }
+    }
+    init => { want(); }
+    changed item => { want(); }
     height: 48px;
     width: 72px;
     accessible-role: button;
@@ -90,7 +119,9 @@ component GuildButton inherits Rectangle {
         width: 48px; height: 48px;
         background: item.selected || ta.has-hover ? Theme.accent : Theme.main;
         border-radius: item.selected || ta.has-hover ? 16px : 24px;
-        Text { text: item.initial; color: Theme.bright; font-size: 16px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+        clip: true;
+        if item.icon.width == 0: Text { text: item.initial; color: Theme.bright; font-size: 16px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+        if item.icon.width > 0: Image { width: parent.width; height: parent.height; source: item.icon; }
     }
     Badge { x: 44px; y: 30px; mentions: item.mentions; }
     ta := TouchArea { clicked => { root.clicked(); } }
@@ -124,7 +155,9 @@ component ChannelButton inherits Rectangle {
 
 component Action inherits Rectangle {
     in property <string> label;
+    // either a text glyph (emoji render reliably) or an icon path from `Icons`
     in property <string> glyph;
+    in property <string> icon;
     callback clicked;
     width: 28px;
     height: 24px;
@@ -133,8 +166,68 @@ component Action inherits Rectangle {
     accessible-role: button;
     accessible-label: root.label;
     accessible-action-default => { root.clicked(); }
-    Text { text: root.glyph; color: Theme.text; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
+    if root.icon == "": Text { text: root.glyph; color: Theme.text; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
+    if root.icon != "": Icon { commands: root.icon; }
     ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+// A rich embed: colour bar, author, title (a link when it has a url), description, fields, footer.
+component EmbedView inherits Rectangle {
+    in property <EmbedItem> item;
+    callback link(string);
+    background: #2b2d31;
+    border-radius: 4px;
+    max-width: 520px;
+    clip: true;
+    accessible-role: groupbox;
+    accessible-label: item.title != "" ? item.title : item.author;
+    HorizontalLayout {
+        Rectangle { width: 4px; background: item.has-color ? item.color : #1e1f22; }
+        VerticalLayout {
+            padding: 10px; padding-left: 12px; spacing: 4px;
+            if item.author != "": Text { text: item.author; color: Theme.bright; font-size: 12px; font-weight: 600; wrap: word-wrap; }
+            if item.title != "": Text {
+                text: item.title; font-size: 15px; font-weight: 700; wrap: word-wrap;
+                color: item.url != "" ? Theme.link : Theme.bright;
+                accessible-role: button; // must be constant; a title without a link does nothing when activated
+                accessible-action-default => { if item.url != "" { root.link(item.url); } }
+                TouchArea { enabled: item.url != ""; mouse-cursor: item.url != "" ? pointer : default; clicked => { root.link(item.url); } }
+            }
+            if item.has-body: StyledText {
+                text: item.body; default-color: Theme.text; link-color: Theme.link; default-font-size: 14px;
+                selectable: true;
+                link-clicked(l) => { root.link(l); }
+            }
+            for f in item.fields: VerticalLayout {
+                spacing: 1px; padding-top: 2px;
+                Text { text: f.name; color: Theme.bright; font-size: 13px; font-weight: 700; wrap: word-wrap; }
+                StyledText { text: f.value; default-color: Theme.text; link-color: Theme.link; default-font-size: 13px; link-clicked(l) => { root.link(l); } }
+            }
+            if item.footer != "": Text { text: item.footer; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
+        }
+    }
+}
+
+component ReactionChipView inherits Rectangle {
+    in property <ReactionItem> item;
+    callback clicked;
+    height: 24px;
+    width: chip-text.preferred-width + 16px;
+    border-radius: 8px;
+    background: item.me ? #3b405a : Theme.side;
+    border-width: 1px;
+    border-color: item.me ? Theme.accent : (cta.has-hover ? Theme.muted : transparent);
+    accessible-role: button;
+    accessible-label: item.label + ", " + item.count + (item.me ? ", you reacted; click to remove" : "; click to react");
+    accessible-action-default => { root.clicked(); }
+    chip-text := Text {
+        text: item.label + " " + item.count;
+        color: item.me ? Theme.bright : Theme.text;
+        font-size: 13px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    cta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
 
 component MessageRowView inherits TouchArea {
@@ -143,6 +236,8 @@ component MessageRowView inherits TouchArea {
     callback edit;
     callback delete;
     callback react;
+    callback react-chip(int);
+    callback profile;
     callback discard;
     callback link(string);
     // url and the size it is shown at, in physical pixels
@@ -160,14 +255,28 @@ component MessageRowView inherits TouchArea {
     HorizontalLayout {
       padding-left: 16px; padding-right: 16px; padding-top: 6px; padding-bottom: 6px; spacing: 12px;
       opacity: item.state == 1 ? 0.6 : 1.0;
-      VerticalLayout { alignment: start; padding-top: 2px; Avatar { source: item.avatar; } }
+      VerticalLayout { alignment: start; padding-top: 2px; Avatar {
+          source: item.avatar;
+          accessible-role: button; accessible-label: "Profile of " + item.author;
+          accessible-action-default => { root.profile(); }
+          TouchArea { mouse-cursor: pointer; clicked => { root.profile(); } }
+      } }
       VerticalLayout {
         spacing: 2px;
-        if item.reply != "": Text { text: "↩ " + item.reply; color: Theme.muted; font-size: 12px; overflow: elide; }
+        if item.reply != "": HorizontalLayout {
+            spacing: 4px;
+            VerticalLayout { alignment: center; Icon { commands: Icons.reply; width: 12px; height: 12px; fill: Theme.muted; } }
+            Text { text: item.reply; color: Theme.muted; font-size: 12px; overflow: elide; }
+        }
         HorizontalLayout {
             spacing: 8px;
             alignment: start;
-            Text { text: item.author; color: Theme.bright; font-size: 15px; font-weight: 700; }
+            Text {
+                text: item.author; color: an.has-hover ? Theme.link : Theme.bright; font-size: 15px; font-weight: 700;
+                accessible-role: button; accessible-label: "Profile of " + item.author;
+                accessible-action-default => { root.profile(); }
+                an := TouchArea { mouse-cursor: pointer; clicked => { root.profile(); } }
+            }
             Text { text: item.time; color: Theme.muted; font-size: 11px; vertical-alignment: bottom; }
             if item.edited: Text { text: "(edited)"; color: Theme.muted; font-size: 11px; vertical-alignment: bottom; }
         }
@@ -178,6 +287,10 @@ component MessageRowView inherits TouchArea {
             default-font-size: 15px;
             selectable: true;
             link-clicked(l) => { root.link(l); }
+        }
+        for e in item.embeds: HorizontalLayout {
+            alignment: start; padding-top: 2px;
+            EmbedView { item: e; link(l) => { root.link(l); } }
         }
         if item.thumb-url != "": HorizontalLayout {
             alignment: start;
@@ -192,7 +305,11 @@ component MessageRowView inherits TouchArea {
             }
         }
         if item.extras != "": Text { text: item.extras; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
-        if item.reactions != "": Text { text: item.reactions; color: Theme.text; font-size: 13px; wrap: word-wrap; }
+        // shortcut: one line of chips, no wrapping (Slint has no flow layout); extra chips are clipped
+        if item.reactions.length > 0: HorizontalLayout {
+            alignment: start; spacing: 4px; padding-top: 2px;
+            for r[c] in item.reactions: ReactionChipView { item: r; clicked => { root.react-chip(c); } }
+        }
         if item.state == 2: Rectangle {
             height: 18px;
             accessible-role: button;
@@ -211,10 +328,10 @@ component MessageRowView inherits TouchArea {
         Rectangle { background: Theme.side; border-radius: 6px; }
         HorizontalLayout {
             padding: 2px; padding-left: 4px;
-            Action { label: "Reply"; glyph: "↩"; clicked => { root.reply(); } }
+            Action { label: "Reply"; icon: Icons.reply; clicked => { root.reply(); } }
             Action { label: "Add reaction"; glyph: "👍"; clicked => { root.react(); } }
-            if root.item.own: Action { label: "Edit message"; glyph: "✎"; clicked => { root.edit(); } }
-            if root.item.own: Action { label: "Delete message"; glyph: "🗑"; clicked => { root.delete(); } }
+            if root.item.own: Action { label: "Edit message"; icon: Icons.edit; clicked => { root.edit(); } }
+            if root.item.own: Action { label: "Delete message"; icon: Icons.delete; clicked => { root.delete(); } }
         }
     }
 }
@@ -293,6 +410,10 @@ export component MainWindow inherits Window {
     callback row-edit(int);
     callback row-delete(int);
     callback row-react(int);
+    // (row, chip index): toggle that reaction
+    callback row-react-chip(int, int);
+    // the author's avatar or name was clicked
+    callback row-profile(int);
     callback row-discard(int);
     callback send(string);
     callback typing-edited;
@@ -338,7 +459,11 @@ export component MainWindow inherits Window {
                     home := TouchArea { clicked => { root.guild-clicked(-1); } }
                 }
                 ListView {
-                    for g[i] in root.guilds: GuildButton { item: g; clicked => { root.guild-clicked(i); } }
+                    for g[i] in root.guilds: GuildButton {
+                        item: g;
+                        clicked => { root.guild-clicked(i); }
+                        need-image(u, w, h) => { root.need-image(u, w, h); }
+                    }
                 }
             }
         }
@@ -410,6 +535,8 @@ export component MainWindow inherits Window {
                         edit => { root.row-edit(i); }
                         delete => { root.row-delete(i); }
                         react => { root.row-react(i); }
+                        react-chip(c) => { root.row-react-chip(i, c); }
+                        profile => { root.row-profile(i); }
                         discard => { root.row-discard(i); }
                         link(l) => { root.open-link(l); }
                         need-image(u, w, h) => { root.need-image(u, w, h); }

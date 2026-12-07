@@ -91,3 +91,62 @@ within the +10% gate): ~1.6 MB more private memory (decoded images, CDN connecti
 in the working set. Threads back to 6.
 Release `quietcord.exe` 13.6 MB (M4: 13.4). New dependencies: `bytes` (already compiled via reqwest); `windows`
 0.62 gains two features (already compiled for accessibility).
+
+## First run against real Discord (2026-12-07)
+
+A real account on a home Windows 11 PC (not CI): 10 servers (906 channels; several large community servers),
+40 DMs, release build with the READY fix (`d24ffc3`), window open on a real display. Same script and scenarios as above;
+the channel-open run used a busy image channel (`QUIETCORD_OPEN_CHANNEL`). No trace enabled.
+
+| Date | Label | WS MB | Private MB | Peak MB | CPU % | Ctx/s | Threads | Account |
+|---|---|---|---|---|---|---|---|---|
+| 2026-12-07 | idle, no channel open | 60.8 | 18.7 | 62.4 | 1.523 | 3.76 | 9 | real, 10 servers |
+| 2026-12-07 | idle, channel open: 50 messages + member list + images | 53.2 | 15.8 | 53.4 | 0.990 | 2.96 | 9 | real, 10 servers |
+
+**Not comparable with the CI rows** (different machine, real payloads, real display), so this is the new real-world
+baseline rather than a regression check. Against the targets in ARCHITECTURE.md section 1:
+
+* **Working set 53-61 MB vs the 60 MB budget**: at the line. Private bytes (16-19 MB, CI: 8-12) are well inside;
+  most of the working set is shared images (system DLLs, WIC codecs, fonts, display driver) on a real desktop.
+  Only 4 MB of private memory separates this from the 5-server fake-gateway runs, so the 10 real servers' state is cheap.
+* ~~Idle is not heartbeat-only~~ **Corrected below:** these two runs overlapped use of the desktop (the owner was
+  chatting and a build ran mid-run), which is what showed up as 1-1.5 % CPU, 3-4 ctx/s and the larger working set.
+  The guess written here first (a sidebar refresh per presence update) was wrong: see the follow-up.
+
+Release `quietcord.exe` (MSVC, static CRT, built locally): 13.7 MiB.
+
+### Follow-up: idle on an untouched desktop, and the sidebar-refresh change (2026-12-07)
+
+**What a real idle account receives** (console mode, 150 s, `QUIETCORD_TRACE`): 43 dispatches, 0.3/s —
+22 `PRESENCE_UPDATE`, 7 `MESSAGE_CREATE` (other channels), 4 `VOICE_STATE_UPDATE`, 3 `VOICE_CHANNEL_START_TIME_UPDATE`,
+2 each `CHANNEL_UNREAD_UPDATE`, `VOICE_CHANNEL_STATUS_UPDATE`, `SESSIONS_REPLACE`, 1 `CHANNEL_DELETE`. They produced
+9 store diffs (7 unread, 2 channel list); presence updates for non-listed members produce none. Console mode
+(no window) idles at 0.75 ctx/s and 0.000 % CPU.
+
+**Change tested:** `Session::refresh` sent three separate UI updates (three UI-thread wake-ups) on every sidebar
+diff, even when no visible row changed (an unread in an already-unread channel). It now sends only the changed
+parts, as one `Update::Batch`, and nothing when nothing changed (unit-tested).
+
+**A/B, alternating builds, desktop untouched** (`bench.ps1`, window open, no channel open; "after" always ran second):
+
+| Date | Label | WS MB | Private MB | Peak MB | CPU % | Ctx/s | Threads | Account |
+|---|---|---|---|---|---|---|---|---|
+| 2026-12-07 | before 1 | 38.7 | 11.6 | 38.9 | 0.000 | 0.20 | 6 | real, 10 servers |
+| 2026-12-07 | after 1 | 34.0 | 10.1 | 35.1 | 0.091 | 0.20 | 6 | real, 10 servers |
+| 2026-12-07 | before 2 | 33.6 | 10.5 | 34.6 | 0.000 | 0.59 | 6 | real, 10 servers |
+| 2026-12-07 | after 2 | 33.4 | 10.4 | 33.8 | 0.065 | 0.40 | 6 | real, 10 servers |
+| 2026-12-07 | before 3 | 33.6 | 10.4 | 34.6 | 0.000 | 0.40 | 6 | real, 10 servers |
+| 2026-12-07 | after 3 | 33.1 | 9.7 | 34.4 | 0.052 | 0.40 | 6 | real, 10 servers |
+
+Medians: before 33.6 MB WS / 10.5 MB private / 0.40 ctx/s; after 33.4 / 10.1 / 0.40. **No measurable difference
+at idle**: idle dispatches are too rare (0.3/s, ~9 sidebar diffs per 150 s) for the saved wake-ups to show in a
+120 s sample. The CPU column is at the counter's resolution for both (0.05-0.09 % is 60-110 ms over 120 s, a handful of
+15.6 ms scheduler ticks; 0.000 means less than one was charged), and run order was not alternated within pairs, so
+the small "after" CPU readings are not a regression signal. The change is kept for busy periods (each sidebar diff
+now costs at most one UI wake-up instead of three), not for an idle gain.
+
+**Against the targets on a real account with 10 servers, untouched desktop:** ~33 MB working set (target < 60),
+~10 MB private, ~0 % CPU, 0.4 ctx/s (heartbeat-level). All met. Desktop activity around the window (other apps,
+typing elsewhere) raises all three, as the first two rows show; that cost is the window's and is not
+from gateway traffic. A channel-visibility cache (recomputing 906 channels' permissions per refresh) was considered
+and **not** done: idle CPU is already at the floor, so it would add invalidation complexity for no measured gain.

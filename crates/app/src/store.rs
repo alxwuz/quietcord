@@ -240,7 +240,8 @@ fn opt<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> 
 }
 
 impl Store {
-    pub fn apply_ready(&mut self, r: Ready) -> Diff {
+    pub fn apply_ready(&mut self, mut r: Ready) -> Diff {
+        r.resolve_dm_recipients();
         *self = Store {
             me: r.user.id.parse().unwrap_or(0),
             me_name: r
@@ -268,6 +269,7 @@ impl Store {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "online".into());
         self.add_presences(r.presences);
+        self.add_presences(r.merged_presences.friends);
         self.guilds = r.guilds;
         self.dms = r.private_channels;
         self.sort_dms();
@@ -460,21 +462,24 @@ impl Store {
             .filter(|c| c.kind == ChannelKind::Category)
             .collect();
         cats.sort_by_key(|c| (c.position, c.id));
-        let children = |parent: Option<u64>| {
+        // A parent that is not a category of this guild counts as none, so the channel is not lost.
+        let parent = |c: &Channel| c.parent_id.filter(|p| cats.iter().any(|k| k.id == *p));
+        let children = |p: Option<u64>| {
             let mut v: Vec<&Channel> = g
                 .channels
                 .iter()
-                .filter(|c| c.kind != ChannelKind::Category && c.parent_id == parent && can_view(c))
+                .filter(|c| c.kind != ChannelKind::Category && parent(c) == p && can_view(c))
                 .collect();
             v.sort_by_key(key);
             v
         };
         let mut out = vec![(None, children(None))];
-        for cat in cats {
+        for cat in &cats {
             let kids = children(Some(cat.id));
-            // Hidden categories with no visible children are not shown.
-            if !kids.is_empty() && can_view(cat) {
-                out.push((Some(cat), kids));
+            // Found live: a channel you can see stays listed under its header even when the
+            // category itself denies VIEW_CHANNEL, as in the official client. Empty categories are hidden.
+            if !kids.is_empty() {
+                out.push((Some(*cat), kids));
             }
         }
         out.retain(|(c, k)| c.is_some() || !k.is_empty());
@@ -539,6 +544,11 @@ impl Store {
 
     pub fn open_channel(&self) -> Option<&OpenChannel> {
         self.open.as_ref()
+    }
+
+    /// A friend's presence (from READY / PRESENCE_UPDATE), if known.
+    pub fn presence(&self, user: u64) -> Option<&Presence> {
+        self.presences.get(&user)
     }
 
     /// Start showing `id`; the previous window is dropped (it is re-fetched on reopen).
@@ -1081,6 +1091,33 @@ mod tests {
                     Some("Text".into()),
                     vec!["general".to_string(), "voice".to_string()]
                 ), // text before voice; secret + empty category hidden
+            ]
+        );
+    }
+
+    /// Found live: channels you can see under a category you cannot see were dropped with it;
+    /// a parent id that is not a category of the guild lost the channel entirely.
+    #[test]
+    fn visible_channel_under_hidden_category_is_listed() {
+        let mut r = ready();
+        let deny_view: model::guild::Overwrite =
+            serde_json::from_str(r#"{"id":"100","type":0,"allow":"0","deny":"1024"}"#).unwrap();
+        let allow_me: model::guild::Overwrite =
+            serde_json::from_str(r#"{"id":"1","type":1,"allow":"1024","deny":"0"}"#).unwrap();
+        let g = &mut r.guilds[0];
+        g.channels[0].permission_overwrites.push(deny_view); // category "Text" hidden
+        g.channels[1].permission_overwrites.push(allow_me); // but "general" granted to me
+        g.channels[6].permission_overwrites.clear(); // "hidden2" now visible ...
+        g.channels[6].parent_id = Some(999); // ... under a parent that does not exist
+        let mut s = Store::default();
+        s.apply_ready(r);
+        assert_eq!(
+            names(&s),
+            vec![
+                (None, vec!["loose".to_string(), "hidden2".to_string()]), // same position: by id
+                // "voice" has no overwrites of its own: children do not inherit the category's
+                // at read time (a synced child carries copies), so it stays visible too.
+                (Some("Text".into()), vec!["general".to_string(), "voice".to_string()]),
             ]
         );
     }
