@@ -50,38 +50,31 @@ milestone starts. `cache` (SQLite) was planned for M3 and deliberately skipped (
 | M3 | Messages: history + older pages, send (exactly once via nonce), edit, delete, reactions (👍 toggle), replies, typing, coalesced acks, markdown subset, safe links | 28.8 / 31.0 |
 | M4 | Lazy member list (op 37, sparse model), presence dots, own status (op 3), profile card | 28.9 / 31.9 |
 | Catch-up | Avatars, image thumbnails (fetched without token, WIC decode, 8 MB cache), file upload (picker, chip, multipart) | 29.1 / 34.4 |
+| Live check (PC, 2026-12-07) | Real READY parsing fixed (bare-array `read_state`/`user_guild_settings`), acks, profile card, reactions per emoji, server icons, embeds as cards, system messages, channels under hidden categories, drawn icons, `QUIETCORD_TRACE`, batched sidebar refreshes | real account, 10 servers: ~33 MB WS, ~10 MB private, ~0 % CPU, 0.4 ctx/s |
 
-All of it is tested only against the fake gateway. **Nothing has run against real Discord yet.**
+CI rows use the fake gateway; the last row is a real account on a home PC (see BENCHMARKS.md, not comparable with CI).
 
-## 4. Next: verify on a real account (needs the Windows PC)
+## 4. Real-account verification (needs the Windows PC)
 
-Do this before M5: everything after builds on these shapes.
+Mostly done on 2026-12-07 (ARCHITECTURE.md section 8, "Verified live"): QR login, READY, acks, op 37 member
+list, presence, profile, multipart upload, media proxy + WebP (Windows 11), messages and reactions.
 
-Setup: Rust via rustup with the MSVC toolchain; Visual Studio Build Tools with "Desktop development with C++".
-Then `cargo build --release` and `cargo test --workspace`.
+Setup on a PC: Rust via rustup with the MSVC toolchain; Visual Studio Build Tools with "Desktop development
+with C++". Then `cargo build --release` and `cargo test --workspace`.
 
 ```powershell
 target\release\quietcord.exe qr          # log in by scanning with the phone app (or `login` to paste a token)
-$env:QUIETCORD_DUMP_READY = "ready.json"; target\release\quietcord.exe console   # capture a real READY
+$env:QUIETCORD_TRACE = "trace"; target\release\quietcord.exe console   # save scrubbed first payloads per event/route
 target\release\quietcord.exe             # the window
 ```
 
-Checklist (ARCHITECTURE.md section 8 has the full table):
+Still open:
 
-- [ ] Refresh build number / versions in `crates/model/src/props.rs` from the current official client.
-- [ ] READY: guilds, channels, `read_state`, `user_guild_settings`, `merged_members`, `presences`, `sessions`,
-      `capabilities`. Replace the synthetic fixtures in `crates/gateway/tests/fixtures` with a scrubbed real dump.
-- [ ] Visible channels match the official client (permission algorithm).
-- [ ] Unread badges clear on read (`ack` body `{"token":null}`).
-- [ ] Message shapes: create/update/delete, reactions, typing, replies, embeds, attachments.
-- [ ] Member list: op 37 shape, SYNC/INSERT/UPDATE/DELETE/INVALIDATE, scrolling a big server.
-- [ ] Presence dots on DMs and in the member list; status change sticks for the session.
-- [ ] Profile card bio/pronouns (`GET /users/{id}/profile`).
-- [ ] Sending a file (direct multipart may be refused for users; fallback is `POST /channels/{id}/attachments`
-      then upload to the returned URL, then send with `uploaded_filename`).
-- [ ] Thumbnails load (media proxy `width`/`height`), WebP on Windows 10.
-- [ ] Scrolling feel, hover bar, composer keys (Enter, Shift+Enter, Esc, Up) with real data.
-- [ ] Real benchmark: `bench\bench.ps1` idle with the real account, rows added to BENCHMARKS.md.
+- [ ] Refresh build number / versions in `crates/model/src/props.rs` (`400000` is a placeholder) from the current official client.
+- [ ] Visible channels match the official client in every server; read-only channels show a disabled composer.
+- [ ] `MESSAGE_UPDATE` and typing `member` shapes (capture with the trace on).
+- [ ] Long scroll-back sessions: watch for scroll drift.
+- [ ] WebP thumbnails on Windows 10.
 
 ## 5. M5: Voice (with DAVE end-to-end encryption)
 
@@ -151,7 +144,7 @@ New crate `media`.
 Messaging: emoji picker (button only toggles 👍), custom emoji and sticker images, message search and jump,
 mention autocomplete, spoiler reveal, read-only channel composer state, capping scroll-back memory.
 Members: non-friend DM presence, member search, gradient role colours, mutual servers/friends on the card.
-Images: DM-list avatars, server icons, animated avatars/GIFs (first frame only now), drag-and-drop and paste of
+Images: DM-list avatars, animated avatars/GIFs (first frame only now), drag-and-drop and paste of
 files, several files per message, upload progress, retrying failed images.
 Login: QR code drawn in the window (now in the terminal).
 Infra: thread count noted in M4 (7 vs 5) resolved itself in the catch-up run (6); keep an eye on it.
