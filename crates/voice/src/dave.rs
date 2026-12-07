@@ -240,6 +240,7 @@ mod tests {
             mode: proto::AES_MODE.into(),
             secret_key: [0; 32],
             dave_protocol_version: v,
+            video_codec: None,
         }
     }
 

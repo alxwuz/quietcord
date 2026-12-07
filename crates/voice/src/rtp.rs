@@ -39,8 +39,24 @@ pub struct Packet<'a> {
     pub ssrc: u32,
     pub sequence: u16,
     pub timestamp: u32,
-    /// The Opus frame (still DAVE-encrypted in an E2EE call).
+    /// RTP payload type (Opus 120, video per the negotiated codecs).
+    pub payload_type: u8,
+    /// Last packet of a video frame.
+    pub marker: bool,
+    /// Header extension elements (decrypted), without the 4-byte preamble; empty if none.
+    pub extension: &'a [u8],
+    /// The Opus frame or video payload (still DAVE-encrypted in an E2EE call).
     pub payload: &'a [u8],
+}
+
+/// Fields of an outgoing RTP header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Header {
+    pub ssrc: u32,
+    pub sequence: u16,
+    pub timestamp: u32,
+    pub payload_type: u8,
+    pub marker: bool,
 }
 
 /// Transport crypto for one voice session (`secret_key` from Session Description).
@@ -71,17 +87,35 @@ impl Transport {
         payload: &[u8],
         out: &mut Vec<u8>,
     ) {
+        let h = Header { ssrc, sequence, timestamp, payload_type: PAYLOAD_TYPE, marker: false };
+        self.seal_ext(h, &[], payload, out);
+    }
+
+    /// Like [`seal`](Self::seal) with any payload type / marker and an optional header extension.
+    /// `extension` holds one-byte-header elements (RFC 8285), padded here to 32-bit words; its preamble
+    /// (`BE DE` + length) is authenticated in clear, the elements are encrypted with the payload
+    /// (Discord's rtpsize rule, as on receive).
+    pub fn seal_ext(&mut self, h: Header, extension: &[u8], payload: &[u8], out: &mut Vec<u8>) {
         out.clear();
-        out.reserve(HEADER + payload.len() + TAG + NONCE);
-        out.push(FIRST_BYTE);
-        out.push(PAYLOAD_TYPE);
-        out.extend_from_slice(&sequence.to_be_bytes());
-        out.extend_from_slice(&timestamp.to_be_bytes());
-        out.extend_from_slice(&ssrc.to_be_bytes());
+        let words = extension.len().div_ceil(4);
+        out.reserve(HEADER + 4 + 4 * words + payload.len() + TAG + NONCE);
+        out.push(if words > 0 { FIRST_BYTE | 0x10 } else { FIRST_BYTE });
+        out.push(h.payload_type & 0x7F | if h.marker { 0x80 } else { 0 });
+        out.extend_from_slice(&h.sequence.to_be_bytes());
+        out.extend_from_slice(&h.timestamp.to_be_bytes());
+        out.extend_from_slice(&h.ssrc.to_be_bytes());
+        let mut clear = HEADER;
+        if words > 0 {
+            out.extend_from_slice(&[0xBE, 0xDE]);
+            out.extend_from_slice(&(words as u16).to_be_bytes());
+            clear += 4;
+            out.extend_from_slice(extension);
+            out.resize(clear + 4 * words, 0); // padding
+        }
         out.extend_from_slice(payload);
         let counter = self.counter.to_be_bytes();
         self.counter = self.counter.wrapping_add(1);
-        let (header, body) = out.split_at_mut(HEADER);
+        let (header, body) = out.split_at_mut(clear);
         let tag = self
             .key
             .seal_in_place_separate_tag(nonce(counter), Aad::from(&*header), body)
@@ -119,6 +153,8 @@ impl Transport {
             return Err(Error::NotAudio);
         }
         let ssrc = u32::from_be_bytes(packet[8..12].try_into().unwrap());
+        let payload_type = packet[1] & 0x7F;
+        let marker = packet[1] & 0x80 != 0;
         let sequence = u16::from_be_bytes([packet[2], packet[3]]);
         let timestamp = u32::from_be_bytes(packet[4..8].try_into().unwrap());
         let len = packet.len();
@@ -143,6 +179,9 @@ impl Transport {
             ssrc,
             sequence,
             timestamp,
+            payload_type,
+            marker,
+            extension: &plain[..ext_body],
             payload: &plain[ext_body..end],
         })
     }
@@ -214,6 +253,28 @@ mod tests {
         let t = Transport::with_counter(&KEY, 0);
         let p = t.open(&mut pkt).unwrap();
         assert_eq!((p.ssrc, p.payload), (3, &b"frame"[..]));
+    }
+
+    /// Video packets: payload type, marker bit, and a header extension (preamble clear, elements
+    /// encrypted) survive a round trip, and the elements are exposed on receive.
+    #[test]
+    fn video_packet_with_extension_and_marker() {
+        let mut t = Transport::with_counter(&KEY, 1);
+        let ext = [0x52, 0x00, 0x00, 0x00]; // one-byte element: id 5, len 3 (playout delay 0/0)
+        let h = Header { ssrc: 9, sequence: 7, timestamp: 90_000, payload_type: 103, marker: true };
+        let mut out = vec![];
+        t.seal_ext(h, &ext, b"nal", &mut out);
+        assert_eq!(out[0], 0x90, "extension bit");
+        assert_eq!(out[1], 0x80 | 103, "marker + payload type");
+        assert_eq!(&out[12..16], &[0xBE, 0xDE, 0, 1], "preamble in clear, one word");
+        assert_ne!(&out[16..20], &ext, "elements encrypted");
+        let p = t.open(&mut out).unwrap();
+        assert_eq!((p.payload_type, p.marker, p.extension, p.payload), (103, true, &ext[..], &b"nal"[..]));
+        // Audio path unchanged: no extension, no marker.
+        let mut a = vec![];
+        t.seal(1, 1, 1, b"op", &mut a);
+        let p = t.open(&mut a).unwrap();
+        assert_eq!((p.payload_type, p.marker, p.extension.len()), (PAYLOAD_TYPE, false, 0));
     }
 
     #[test]

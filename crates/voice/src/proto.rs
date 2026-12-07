@@ -18,6 +18,7 @@ pub mod op {
     pub const RESUME: u8 = 7;
     pub const HELLO: u8 = 8;
     pub const RESUMED: u8 = 9;
+    pub const VIDEO: u8 = 12;
     pub const CLIENTS_CONNECT: u8 = 11;
     pub const CLIENT_DISCONNECT: u8 = 13;
     pub const DAVE_PREPARE_TRANSITION: u8 = 21;
@@ -38,6 +39,16 @@ pub const MAX_DAVE_VERSION: u16 = 1;
 pub const AES_MODE: &str = "aead_aes256_gcm_rtpsize";
 /// Speaking flags: microphone.
 pub const SPEAKING_MIC: u32 = 1;
+/// RTP payload types we offer in Select Protocol (community docs' example values; 96 is reserved).
+pub const PT_OPUS: u8 = 120;
+pub const PT_H264: u8 = 103;
+pub const PT_H264_RTX: u8 = 104;
+/// Our camera stream: one quality level (no simulcast yet).
+pub const VIDEO_RID: &str = "100";
+pub const VIDEO_MAX_BITRATE: u32 = 1_500_000;
+pub const VIDEO_FPS: u32 = 30;
+pub const VIDEO_WIDTH: u32 = 640;
+pub const VIDEO_HEIGHT: u32 = 360;
 
 /// Everything we need from the main gateway to connect.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,8 +75,16 @@ impl Join {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Incoming {
     Hello { heartbeat_interval: u64 },
-    Ready { ssrc: u32, ip: String, port: u16, modes: Vec<String> },
-    SessionDescription { mode: String, secret_key: [u8; 32], dave_protocol_version: u16 },
+    Ready { ssrc: u32, ip: String, port: u16, modes: Vec<String>, streams: Vec<StreamInfo> },
+    SessionDescription {
+        mode: String,
+        secret_key: [u8; 32],
+        dave_protocol_version: u16,
+        /// The call's video codec, e.g. "H264" *(community)*.
+        video_codec: Option<String>,
+    },
+    /// Op 12 from the server: this user's media ssrcs; `video_ssrc` 0 = camera off *(community)*.
+    Video { user_id: u64, audio_ssrc: u32, video_ssrc: u32, active: bool },
     Speaking { user_id: u64, ssrc: u32, speaking: u32 },
     HeartbeatAck,
     Resumed,
@@ -120,6 +139,23 @@ struct ReadyD {
     port: u16,
     #[serde(default)]
     modes: Vec<String>,
+    #[serde(default)]
+    streams: Vec<StreamInfo>,
+}
+
+/// One of our media streams as Ready assigns it (ssrcs to use for video) *(community)*.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct StreamInfo {
+    #[serde(default)]
+    pub ssrc: u32,
+    #[serde(default)]
+    pub rtx_ssrc: u32,
+    #[serde(default)]
+    pub rid: String,
+    #[serde(default)]
+    pub quality: u32,
+    #[serde(default)]
+    pub active: bool,
 }
 
 #[derive(Deserialize)]
@@ -128,6 +164,20 @@ struct SessionD {
     secret_key: Vec<u8>,
     #[serde(default)]
     dave_protocol_version: u16,
+    #[serde(default)]
+    video_codec: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct VideoD {
+    #[serde(deserialize_with = "sf")]
+    user_id: u64,
+    #[serde(default)]
+    audio_ssrc: u32,
+    #[serde(default)]
+    video_ssrc: u32,
+    #[serde(default)]
+    streams: Vec<StreamInfo>,
 }
 
 #[derive(Deserialize)]
@@ -177,7 +227,7 @@ pub fn parse_text(text: &str) -> Option<(Option<u64>, Incoming)> {
             },
             op::READY => {
                 let r: ReadyD = serde_json::from_value(v).ok()?;
-                Incoming::Ready { ssrc: r.ssrc, ip: r.ip, port: r.port, modes: r.modes }
+                Incoming::Ready { ssrc: r.ssrc, ip: r.ip, port: r.port, modes: r.modes, streams: r.streams }
             }
             op::SESSION_DESCRIPTION => {
                 let s: SessionD = serde_json::from_value(v).ok()?;
@@ -185,7 +235,13 @@ pub fn parse_text(text: &str) -> Option<(Option<u64>, Incoming)> {
                     mode: s.mode,
                     secret_key: s.secret_key.try_into().ok()?,
                     dave_protocol_version: s.dave_protocol_version,
+                    video_codec: s.video_codec,
                 }
+            }
+            op::VIDEO => {
+                let x: VideoD = serde_json::from_value(v).ok()?;
+                let active = x.streams.iter().any(|s| s.active) || x.video_ssrc != 0;
+                Incoming::Video { user_id: x.user_id, audio_ssrc: x.audio_ssrc, video_ssrc: x.video_ssrc, active }
             }
             op::SPEAKING => {
                 let s: SpeakingD = serde_json::from_value(v).ok()?;
@@ -255,6 +311,26 @@ pub fn identify(j: &Join) -> String {
         "session_id": j.session_id,
         "token": j.token,
         "max_dave_protocol_version": MAX_DAVE_VERSION,
+        // Ask Ready to assign video ssrcs (needed to send a camera) *(community)*.
+        "video": true,
+        "streams": [{"type": "video", "rid": VIDEO_RID, "quality": 100}],
+    }})
+    .to_string()
+}
+
+/// Op 12: our media ssrcs and whether our camera is on. Must be sent once before sending *or receiving*
+/// video *(community)*.
+pub fn video(audio_ssrc: u32, video_ssrc: u32, rtx_ssrc: u32, active: bool) -> String {
+    json!({"op": op::VIDEO, "d": {
+        "audio_ssrc": audio_ssrc,
+        "video_ssrc": if active { video_ssrc } else { 0 },
+        "rtx_ssrc": if active { rtx_ssrc } else { 0 },
+        "streams": [{
+            "type": "video", "rid": VIDEO_RID, "ssrc": video_ssrc, "rtx_ssrc": rtx_ssrc,
+            "active": active, "quality": 100,
+            "max_bitrate": VIDEO_MAX_BITRATE, "max_framerate": VIDEO_FPS,
+            "max_resolution": {"type": "fixed", "width": VIDEO_WIDTH, "height": VIDEO_HEIGHT},
+        }],
     }})
     .to_string()
 }
@@ -279,6 +355,12 @@ pub fn select_protocol(address: &str, port: u16) -> String {
     json!({"op": op::SELECT_PROTOCOL, "d": {
         "protocol": "udp",
         "data": {"address": address, "port": port, "mode": AES_MODE},
+        // Opus for audio, H.264 (encode + decode) for video; the server picks the call's video codec.
+        "codecs": [
+            {"name": "opus", "type": "audio", "priority": 1000, "payload_type": PT_OPUS},
+            {"name": "H264", "type": "video", "priority": 1000, "payload_type": PT_H264,
+             "rtx_payload_type": PT_H264_RTX, "encode": true, "decode": true},
+        ],
     }})
     .to_string()
 }
@@ -347,6 +429,32 @@ mod tests {
         assert_eq!(key_package(&[1, 2]), [26, 1, 2]);
         assert_eq!(commit_welcome(&[1], Some(&[2, 3])), [28, 1, 2, 3]);
         assert_eq!(commit_welcome(&[1], None), [28, 1]);
+    }
+
+    /// Video signalling shapes from the community docs' examples.
+    #[test]
+    fn video_signalling() {
+        let v: Value = serde_json::from_str(&identify(&join())).unwrap();
+        assert_eq!((v["d"]["video"].as_bool(), v["d"]["streams"][0]["rid"].as_str()), (Some(true), Some("100")));
+        let v: Value = serde_json::from_str(&select_protocol("1.2.3.4", 5)).unwrap();
+        let codecs = v["d"]["codecs"].as_array().unwrap();
+        assert_eq!((codecs[0]["name"].as_str(), codecs[0]["payload_type"].as_u64()), (Some("opus"), Some(120)));
+        assert_eq!((codecs[1]["name"].as_str(), codecs[1]["rtx_payload_type"].as_u64()), (Some("H264"), Some(104)));
+        let on: Value = serde_json::from_str(&video(10, 11, 12, true)).unwrap();
+        assert_eq!((on["op"].as_u64(), on["d"]["video_ssrc"].as_u64(), on["d"]["streams"][0]["active"].as_bool()), (Some(12), Some(11), Some(true)));
+        let off: Value = serde_json::from_str(&video(10, 11, 12, false)).unwrap();
+        assert_eq!(off["d"]["video_ssrc"], 0, "camera off: no video ssrc announced");
+
+        let (_, m) = parse_text(r#"{"op":2,"d":{"ssrc":12871,"ip":"1.2.3.4","port":5,"modes":[],
+            "streams":[{"type":"video","ssrc":12872,"rtx_ssrc":12873,"rid":"50","quality":50,"active":false},
+                       {"type":"video","ssrc":12874,"rtx_ssrc":12875,"rid":"100","quality":100,"active":false}]}}"#).unwrap();
+        let Incoming::Ready { streams, .. } = m else { panic!() };
+        assert_eq!((streams[1].rid.as_str(), streams[1].ssrc, streams[1].rtx_ssrc), ("100", 12874, 12875));
+        let (_, m) = parse_text(r#"{"op":12,"d":{"user_id":"42","audio_ssrc":5,"video_ssrc":6,
+            "streams":[{"ssrc":6,"rtx_ssrc":7,"rid":"100","quality":100,"active":true}]}}"#).unwrap();
+        assert_eq!(m, Incoming::Video { user_id: 42, audio_ssrc: 5, video_ssrc: 6, active: true });
+        let (_, m) = parse_text(r#"{"op":4,"d":{"mode":"m","secret_key":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"video_codec":"H264"}}"#).unwrap();
+        assert!(matches!(m, Incoming::SessionDescription { video_codec: Some(c), .. } if c == "H264"));
     }
 
     #[test]
