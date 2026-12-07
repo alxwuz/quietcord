@@ -107,6 +107,7 @@ pub struct Session {
     pending_ack: Option<(u64, u64)>,
     ack_due: Option<Instant>,
     auto_open: Option<u64>,
+    auto_voice: Option<u64>,
     image_jobs: Arc<tokio::sync::Semaphore>,
     /// What `refresh` last sent.
     shown: std::cell::RefCell<Option<Shown>>,
@@ -155,6 +156,10 @@ impl Session {
         let auto_open = std::env::var("QUIETCORD_OPEN_CHANNEL")
             .ok()
             .and_then(|s| s.parse().ok());
+        // Benchmark aid: join this voice channel (or DM call) right after READY.
+        let auto_voice = std::env::var("QUIETCORD_JOIN_VOICE")
+            .ok()
+            .and_then(|s| s.parse().ok());
         let s = Self {
             store: Store::default(),
             rest,
@@ -169,6 +174,7 @@ impl Session {
             pending_ack: None,
             ack_due: None,
             auto_open,
+            auto_voice,
             image_jobs: Arc::new(tokio::sync::Semaphore::new(IMAGE_JOBS)),
             shown: std::cell::RefCell::new(None),
             can_send: true,
@@ -502,6 +508,9 @@ impl Session {
             self.emit(ui::Update::Status("Select a channel.".into()));
         }
         self.refresh();
+        if let Some(c) = self.auto_voice.take() {
+            self.join_voice(c);
+        }
     }
 
     fn open(&mut self, c: u64) {

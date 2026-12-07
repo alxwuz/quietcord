@@ -52,7 +52,13 @@ milestone starts. `cache` (SQLite) was planned for M3 and deliberately skipped (
 | Catch-up | Avatars, image thumbnails (fetched without token, WIC decode, 8 MB cache), file upload (picker, chip, multipart) | 29.1 / 34.4 |
 | Live check (PC, 2026-12-07) | Real READY parsing fixed (bare-array `read_state`/`user_guild_settings`), acks, profile card, reactions per emoji, server icons, embeds as cards, system messages, channels under hidden categories, drawn icons, `QUIETCORD_TRACE`, batched sidebar refreshes | real account, 10 servers: ~33 MB WS, ~10 MB private, ~0 % CPU, 0.4 ctx/s |
 
-CI rows use the fake gateway; the last row is a real account on a home PC (see BENCHMARKS.md, not comparable with CI).
+| M5 (voice) | Voice gateway v8, UDP + AES-256-GCM transport, DAVE v1 (`davey`, verified against official clients), WASAPI audio + Opus (`rusty-opus`), voice channels and DM calls (start/ring/join), mute/deafen, speaking line | real: idle 44.1 MB WS / 9.5 MB private, ~0 % CPU, 0.4 ctx/s; in call 45.5 MB / 10.6 MB, 1.3 % CPU |
+
+CI rows use the fake gateway; the last rows are a real account on a home PC (see BENCHMARKS.md, not comparable with CI).
+
+**Open before M6:** M5's idle working set (44.1 MB) is above the earlier 33-39 MB spread although private bytes fell;
+re-run idle with a private-working-set counter to confirm it is shared pages (BENCHMARKS.md, M5). Optional:
+stop the render stream while nobody talks (removes ~100 wake-ups/s in calls).
 
 ## 4. Real-account verification (needs the Windows PC)
 
@@ -83,7 +89,12 @@ Still open:
 - [ ] Long scroll-back sessions: watch for scroll drift.
 - [ ] WebP thumbnails on Windows 10.
 
-## 5. M5: Voice (with DAVE end-to-end encryption)
+## 5. M5: Voice (with DAVE end-to-end encryption) — done 2026-12-07
+
+Built and verified live (see section 3 and ARCHITECTURE.md, "Voice and DAVE"). Not done within M5: device
+switching/reopen when a headset is unplugged (the audio thread stops; the call stays up), input/output device
+choice and input sensitivity (M9), others in a voice channel listed in the sidebar, own speaking indicator,
+`IAcousticEchoCancellationControl` reference selection. The text below is the original plan.
 
 The largest milestone. New crate `voice`.
 

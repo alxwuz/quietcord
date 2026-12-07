@@ -150,3 +150,26 @@ now costs at most one UI wake-up instead of three), not for an idle gain.
 typing elsewhere) raises all three, as the first two rows show; that cost is the window's and is not
 from gateway traffic. A channel-visibility cache (recomputing 906 channels' permissions per refresh) was considered
 and **not** done: idle CPU is already at the floor, so it would add invalidation complexity for no measured gain.
+
+## M5 (voice), real account, untouched desktop (2026-12-07)
+
+Release build `fe74b6a` + auto-join switch (16.5 MiB `.exe`, M4+: 13.7). Same PC, account and script as the A/B above.
+The in-call run used `QUIETCORD_JOIN_VOICE=<channel>`: alone in a guild voice channel, unmuted, quiet room
+(voice detection sends nothing), both audio threads running, DAVE negotiated (no group while alone).
+
+| Date | Label | WS MB | Private MB | Peak MB | CPU % | Ctx/s | Threads | Account |
+|---|---|---|---|---|---|---|---|---|
+| 2026-12-07 | M5 idle, no call | 44.1 | 9.5 | 44.6 | 0.039 | 0.40 | 5 | real, 10 servers |
+| 2026-12-07 | M5 in a voice channel (alone, unmuted, quiet room) | 45.5 | 10.6 | 45.7 | 1.328 | 202.74 | 7 | real, 10 servers |
+
+* **In call: 45.5 MB vs the 150 MB call budget.** Joining adds ~1 MB private memory and two threads (capture,
+  render), which exist only during the call. Their wake-ups are the audio engine's 10 ms period: 100/s each
+  (`/5`, `/6`); everything else stays at heartbeat level (1.6/s on the network thread). The render thread keeps
+  running while nobody talks: stopping its stream during silence would remove ~100 ctx/s and part of the 1.3 % CPU.
+* **Idle: wake-ups and CPU unchanged** (0.40 ctx/s, ~0 %).
+* **Idle working set 44.1 MB vs the A/B median 33.6 MB (+31 %, outside the 33-39 MB spread seen so far), while
+  private bytes fell (9.5 vs 10.5 MB).** The client's own memory did not grow; the difference is shared pages
+  (the image is 2.8 MiB larger; Windows libraries). **Open:** a repeat idle run that samples
+  `\Process(quietcord)\Working Set - Private` to separate private from shared pages, before M6.
+* Call audio verified by ear in a live DM call with another person (both directions, mute, deafen); the trace
+  of that session was lost with the terminal, so this is not trace-backed.
