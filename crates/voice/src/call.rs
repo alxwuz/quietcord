@@ -66,6 +66,8 @@ struct Media {
     timestamp: u32,
     talking: bool,
     keepalive: u32,
+    /// Our video ssrcs from Ready (rid "100"): (video, rtx). 0 if not assigned.
+    video: (u32, u32),
 }
 
 /// Run the call until it ends (`cmds` closed = we left).
@@ -85,6 +87,9 @@ pub async fn run(
     let mut out = Vec::with_capacity(1500);
     let mut keepalive = interval_at(Instant::now() + KEEPALIVE_EVERY, KEEPALIVE_EVERY);
     let mut e2ee = false;
+    // Video stream ssrc -> user (op 12), and trace-only: video streams already reported.
+    let mut video_users: HashMap<u32, u64> = HashMap::new();
+    let mut seen_video: std::collections::HashSet<(u32, u8)> = std::collections::HashSet::new();
     // Trace only: (user, decrypted?) pairs already reported.
     let mut heard: std::collections::HashSet<(u64, bool)> = std::collections::HashSet::new();
 
@@ -105,11 +110,15 @@ pub async fn run(
                     eprintln!("[voice] <- {}", describe(&m));
                 }
                 match &m {
-                    Incoming::Ready { ssrc, ip, port, .. } => {
+                    Incoming::Ready { ssrc, ip, port, streams, .. } => {
                         match open_media(*ssrc, ip, *port).await {
                             Some((udp, addr, port)) => {
                                 let _ = otx.send(Out::Text(proto::select_protocol(&addr, port)));
-                                media = Some(Media { udp, ssrc: *ssrc, transport: None, sequence: fastrand::u16(..), timestamp: fastrand::u32(..), talking: false, keepalive: 0 });
+                                let video = streams
+                                    .iter()
+                                    .find(|s| s.rid == proto::VIDEO_RID)
+                                    .map_or((0, 0), |s| (s.ssrc, s.rtx_ssrc));
+                                media = Some(Media { udp, ssrc: *ssrc, transport: None, sequence: fastrand::u16(..), timestamp: fastrand::u32(..), talking: false, keepalive: 0, video });
                             }
                             None => return End::Gone(0), // UDP blocked: no media path
                         }
@@ -117,8 +126,13 @@ pub async fn run(
                     Incoming::SessionDescription { secret_key, dave_protocol_version, .. } => {
                         if let Some(md) = &mut media {
                             md.transport = Some(rtp::Transport::new(secret_key));
+                            // Op 12 (camera off) is needed before we may receive others' video *(community)*.
+                            let _ = otx.send(Out::Text(proto::video(md.ssrc, md.video.0, md.video.1, false)));
                         }
                         let _ = events.send(CallEvent::Connected { dave_version: *dave_protocol_version }).await;
+                    }
+                    Incoming::Video { user_id, video_ssrc, .. } if *video_ssrc != 0 => {
+                        video_users.insert(*video_ssrc, *user_id);
                     }
                     Incoming::Speaking { user_id, ssrc, speaking } => {
                         users.insert(*ssrc, *user_id);
@@ -153,6 +167,18 @@ pub async fn run(
                 let Some(md) = &media else { continue };
                 let Some(t) = &md.transport else { continue };
                 let Ok(p) = t.open(&mut buf[..n]) else { continue };
+                if p.payload_type != proto::PT_OPUS {
+                    // Video (M6 in progress): not decoded yet. The trace records the first packet per
+                    // stream, to learn the header extensions official clients send.
+                    if model::trace::enabled() && seen_video.insert((p.ssrc, p.payload_type)) {
+                        eprintln!(
+                            "[voice] first video packet ssrc {} (user {:?}): pt {} marker {} ext {:02x?} payload {} bytes, starts {:02x?}",
+                            p.ssrc, video_users.get(&p.ssrc), p.payload_type, p.marker, p.extension,
+                            p.payload.len(), &p.payload[..p.payload.len().min(4)]
+                        );
+                    }
+                    continue;
+                }
                 let Some(&uid) = users.get(&p.ssrc) else { continue };
                 // Found live: empty packets (no frame) arrive between frames; silence frames carry no audio.
                 if p.payload.is_empty() || p.payload == SILENCE {

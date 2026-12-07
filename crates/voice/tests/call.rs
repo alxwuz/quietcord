@@ -82,6 +82,9 @@ async fn transport_only_call_end_to_end() {
         .await
         .unwrap();
     assert_eq!(event(&mut erx).await, CallEvent::Connected { dave_version: 0 });
+    // Op 12 announces our ssrcs (camera off) so we may receive video.
+    let vid = recv_json(&mut ws).await;
+    assert_eq!((vid["op"].as_u64(), vid["d"]["audio_ssrc"].as_u64(), vid["d"]["video_ssrc"].as_u64()), (Some(12), Some(7), Some(0)));
 
     // Another participant (user 77) speaks on ssrc 1234.
     ws.send(send(json!({"op":5,"d":{"user_id":"77","ssrc":1234,"speaking":1}}))).await.unwrap();
