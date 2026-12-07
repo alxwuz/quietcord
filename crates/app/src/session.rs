@@ -13,6 +13,8 @@ use tokio::sync::mpsc;
 use crate::store::{Diff, MsgDiff, PAGE, Store};
 use crate::view;
 use model::member::{presence_payload, subscribe_payload};
+use model::voice::{VoiceServer, VoiceState, voice_state_payload};
+use voice::call::{self, CallEvent};
 
 pub type Sink = Arc<dyn Fn(ui::Update) + Send + Sync>;
 
@@ -43,6 +45,29 @@ pub enum Done {
     Failed(String),
     /// Profile text for the popup (bio, pronouns), or `None` when it could not be loaded.
     Profile { user: u64, about: Option<String> },
+    /// Something happened in call number `call` (audio frames go elsewhere, not through here).
+    Voice { call: u64, event: CallEvent },
+    /// Call number `call` ended.
+    VoiceEnded { call: u64, end: voice::conn::End },
+}
+
+/// Joining voice takes two main-gateway events; the call runs once both are in.
+enum Voice {
+    Idle,
+    Joining {
+        guild: Option<u64>,
+        channel: u64,
+        session_id: Option<String>,
+        /// (token, endpoint)
+        server: Option<(String, String)>,
+    },
+    InCall {
+        guild: Option<u64>,
+        channel: u64,
+        call: u64,
+        /// Dropping this ends the call task.
+        _cmds: mpsc::Sender<call::Cmd>,
+    },
 }
 
 /// Rows of the member list to subscribe to when row `first` is at the top of the view: the first
@@ -81,6 +106,11 @@ pub struct Session {
     shown: std::cell::RefCell<Option<Shown>>,
     /// Whether the open channel allows sending (no typing notices otherwise).
     can_send: bool,
+    voice: Voice,
+    /// Numbers calls, so a late event from an ended call is not mistaken for the current one.
+    calls: u64,
+    /// TLS for voice servers (the same rustls config as everything else); `None` in tests.
+    voice_connector: Option<voice::Connector>,
 }
 
 pub fn describe(e: &rest::Error) -> String {
@@ -133,6 +163,9 @@ impl Session {
             image_jobs: Arc::new(tokio::sync::Semaphore::new(IMAGE_JOBS)),
             shown: std::cell::RefCell::new(None),
             can_send: true,
+            voice: Voice::Idle,
+            calls: 0,
+            voice_connector: None,
         };
         (s, rx)
     }
@@ -145,6 +178,143 @@ impl Session {
 
     pub fn status(&self, t: &str) {
         self.emit(ui::Update::Status(t.into()));
+    }
+
+    /// TLS for voice servers; set once by the app (tests leave it unset).
+    pub fn set_voice_connector(&mut self, c: voice::Connector) {
+        self.voice_connector = Some(c);
+    }
+
+    /// Join `channel` (a guild voice channel or a DM call); leaves the current call first.
+    fn join_voice(&mut self, channel: u64) {
+        self.leave_voice();
+        let guild = self.store.guild_of(channel).flatten();
+        let _ = self.gw.send(voice_state_payload(guild, Some(channel), false, false));
+        self.voice = Voice::Joining { guild, channel, session_id: None, server: None };
+        self.voice_panel("Connecting…", false);
+    }
+
+    fn leave_voice(&mut self) {
+        let guild = match &self.voice {
+            Voice::Idle => return,
+            Voice::Joining { guild, .. } | Voice::InCall { guild, .. } => *guild,
+        };
+        let _ = self.gw.send(voice_state_payload(guild, None, false, false));
+        self.voice = Voice::Idle; // drops the command sender: the call task ends
+        self.emit(ui::Update::Voice(None));
+    }
+
+    fn voice_panel(&self, status: &str, encrypted: bool) {
+        let channel = match &self.voice {
+            Voice::Idle => return,
+            Voice::Joining { channel, .. } | Voice::InCall { channel, .. } => *channel,
+        };
+        let guild = self.store.guild_of(channel).flatten();
+        let title = self.store.channel(guild, channel).map(|c| c.title()).unwrap_or_default();
+        self.emit(ui::Update::Voice(Some(ui::VoiceRow {
+            title,
+            status: status.into(),
+            encrypted,
+        })));
+    }
+
+    /// Our own VOICE_STATE_UPDATE and the VOICE_SERVER_UPDATE: collect both, then start the call.
+    fn on_voice_dispatch(&mut self, t: &str, d: &str) {
+        match t {
+            "VOICE_STATE_UPDATE" => {
+                let Ok(s) = serde_json::from_str::<VoiceState>(d) else { return };
+                if s.user_id != self.store.me {
+                    return; // other people's voice states: for the speaking list later
+                }
+                if s.channel_id.is_none() {
+                    // Disconnected by Discord (or by another client of ours).
+                    if !matches!(self.voice, Voice::Idle) {
+                        self.voice = Voice::Idle;
+                        self.emit(ui::Update::Voice(None));
+                    }
+                    return;
+                }
+                if let Voice::Joining { channel, session_id, .. } = &mut self.voice
+                    && s.channel_id == Some(*channel)
+                {
+                    *session_id = Some(s.session_id);
+                }
+            }
+            "VOICE_SERVER_UPDATE" => {
+                let Ok(s) = serde_json::from_str::<VoiceServer>(d) else { return };
+                if let (Voice::Joining { server, .. }, Some(endpoint)) = (&mut self.voice, s.endpoint) {
+                    *server = Some((s.token, endpoint));
+                }
+            }
+            _ => return,
+        }
+        self.start_call();
+    }
+
+    fn start_call(&mut self) {
+        let Voice::Joining { guild, channel, session_id: Some(session_id), server: Some((token, endpoint)) } =
+            &self.voice
+        else {
+            return;
+        };
+        let (guild, channel) = (*guild, *channel);
+        let join = voice::proto::Join {
+            endpoint: endpoint.clone(),
+            server_id: guild.unwrap_or(channel),
+            channel_id: channel,
+            user_id: self.store.me,
+            session_id: session_id.clone(),
+            token: token.clone(),
+        };
+        self.calls += 1;
+        let n = self.calls;
+        let cfg = call::Config { url: join.url(), join, connector: self.voice_connector.clone() };
+        let (etx, mut erx) = mpsc::channel(256);
+        let (ctx, crx) = mpsc::channel(64);
+        let done = self.done.clone();
+        let task = tokio::spawn(call::run(cfg, etx, crx));
+        let done2 = done.clone();
+        // Forward call events to the state task; audio frames will go straight to playback instead.
+        tokio::spawn(async move {
+            while let Some(event) = erx.recv().await {
+                if matches!(event, CallEvent::Audio { .. }) {
+                    continue; // shortcut: no playback yet (audio devices come next in M5)
+                }
+                if done2.send(Done::Voice { call: n, event }).is_err() {
+                    return;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            let end = task.await.unwrap_or(voice::conn::End::Left);
+            let _ = done.send(Done::VoiceEnded { call: n, end });
+        });
+        self.voice = Voice::InCall { guild, channel, call: n, _cmds: ctx };
+        self.voice_panel("Connecting…", false);
+    }
+
+    fn on_call_event(&mut self, n: u64, event: CallEvent) {
+        if !matches!(self.voice, Voice::InCall { call, .. } if call == n) {
+            return;
+        }
+        match event {
+            CallEvent::Connected { dave_version } => self.voice_panel("Voice Connected", dave_version > 0),
+            CallEvent::Reconnecting => self.voice_panel("Reconnecting…", false),
+            _ => {}
+        }
+    }
+
+    fn on_call_ended(&mut self, n: u64, end: voice::conn::End) {
+        if !matches!(self.voice, Voice::InCall { call, .. } if call == n) {
+            return; // an earlier call, or we already left
+        }
+        self.leave_voice();
+        let why = match end {
+            voice::conn::End::Left => return,
+            voice::conn::End::Gone(4014) => "Disconnected from voice.".to_string(),
+            voice::conn::End::Gone(c) | voice::conn::End::Fatal(c) => format!("Voice disconnected ({c})."),
+        };
+        self.emit(ui::Update::Notice(why));
     }
 
     /// Push the server rail and channel list to the UI: only the parts that differ from what was
@@ -447,6 +617,8 @@ impl Session {
                     let _ = done.send(Done::Profile { user, about });
                 });
             }
+            ui::Intent::JoinVoice(c) => self.join_voice(c),
+            ui::Intent::LeaveVoice => self.leave_voice(),
             ui::Intent::CloseProfile => {
                 // Found live: without this the card (and its full-window click-catcher) never closed.
                 self.profile = None;
@@ -492,6 +664,8 @@ impl Session {
                 }
             }
             Done::Failed(e) => self.emit(ui::Update::Notice(e)),
+            Done::Voice { call, event } => self.on_call_event(call, event),
+            Done::VoiceEnded { call, end } => self.on_call_ended(call, end),
             Done::Profile { user, about } => {
                 // Only if that popup is still the one open.
                 if self.profile == Some(user)
@@ -523,6 +697,9 @@ impl Session {
 
     /// Handle a gateway dispatch; returns the store's diffs (the console mode prints them).
     pub fn on_dispatch(&mut self, t: &str, d: &str) -> Vec<Diff> {
+        if t == "VOICE_STATE_UPDATE" || t == "VOICE_SERVER_UPDATE" {
+            self.on_voice_dispatch(t, d);
+        }
         let diffs = self.store.dispatch(t, d);
         self.forward(&diffs);
         // A message from someone else in the channel being read counts as read.
@@ -703,6 +880,56 @@ mod tests {
                 rows.splice(0..0, r);
             }
         }
+    }
+
+    /// Joining voice: op 4 out; the call starts only once our VOICE_STATE_UPDATE and the
+    /// VOICE_SERVER_UPDATE are both in; leaving (or being disconnected) clears the panel.
+    #[tokio::test(flavor = "current_thread")]
+    async fn voice_join_waits_for_both_events_and_leaves() {
+        let (base, _log) = stub();
+        let tls = crate::tls().unwrap();
+        let rest = Rest::new(&base, (*tls).clone(), Some("t".into())).unwrap();
+        let updates = Arc::new(Mutex::new(Vec::<Update>::new()));
+        let u = updates.clone();
+        let (gw, mut gw_rx) = mpsc::unbounded_channel();
+        let (mut s, _done) = Session::new(rest, gw, Some(Arc::new(move |x| u.lock().unwrap().push(x))));
+        s.on_ready(ready());
+        updates.lock().unwrap().clear();
+
+        s.on_intent(ui::Intent::JoinVoice(11));
+        let op4: serde_json::Value = serde_json::from_str(&gw_rx.try_recv().unwrap()).unwrap();
+        assert_eq!((op4["op"].as_u64(), op4["d"]["guild_id"].as_str(), op4["d"]["channel_id"].as_str()), (Some(4), Some("100"), Some("11")));
+        let panel = |ups: &[Update]| ups.iter().rev().find_map(|u| match u {
+            Update::Voice(v) => Some(v.clone()),
+            _ => None,
+        });
+        assert_eq!(panel(&updates.lock().unwrap()).flatten().map(|v| v.status), Some("Connecting…".into()));
+
+        // Someone else's voice state and a server update without endpoint change nothing.
+        s.on_dispatch("VOICE_STATE_UPDATE", r#"{"user_id":"5","guild_id":"100","channel_id":"11","session_id":"x"}"#);
+        s.on_dispatch("VOICE_SERVER_UPDATE", r#"{"token":"tok","guild_id":"100","endpoint":null}"#);
+        assert!(matches!(s.voice, Voice::Joining { session_id: None, server: None, .. }));
+        // Ours plus a real endpoint: the call starts.
+        s.on_dispatch("VOICE_STATE_UPDATE", r#"{"user_id":"1","guild_id":"100","channel_id":"11","session_id":"sess"}"#);
+        assert!(matches!(s.voice, Voice::Joining { session_id: Some(_), server: None, .. }));
+        s.on_dispatch("VOICE_SERVER_UPDATE", r#"{"token":"tok","guild_id":"100","endpoint":"127.0.0.1:9"}"#);
+        assert!(matches!(s.voice, Voice::InCall { channel: 11, call: 1, .. }));
+
+        // Leave: op 4 with no channel, panel hidden.
+        s.on_intent(ui::Intent::LeaveVoice);
+        let op4: serde_json::Value = serde_json::from_str(&gw_rx.try_recv().unwrap()).unwrap();
+        assert!(op4["d"]["channel_id"].is_null());
+        assert_eq!(panel(&updates.lock().unwrap()), Some(None));
+        // A late "ended" from that call changes nothing.
+        s.on_done(Done::VoiceEnded { call: 1, end: voice::conn::End::Gone(4014) });
+        assert!(matches!(s.voice, Voice::Idle));
+
+        // Disconnected by Discord while joining: panel hidden too.
+        s.on_intent(ui::Intent::JoinVoice(11));
+        updates.lock().unwrap().clear();
+        s.on_dispatch("VOICE_STATE_UPDATE", r#"{"user_id":"1","guild_id":"100","channel_id":null,"session_id":"sess"}"#);
+        assert!(matches!(s.voice, Voice::Idle));
+        assert_eq!(panel(&updates.lock().unwrap()), Some(None));
     }
 
     /// Measured live: most sidebar refreshes changed nothing visible, and each sent three updates

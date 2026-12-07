@@ -9,6 +9,8 @@
 //! * [`dave`]: DAVE end-to-end encryption state for a call (on `davey`).
 //! * [`call`]: one call: gateway + UDP media + transport crypto + DAVE; Opus frames in and out.
 
+pub use tokio_tungstenite::Connector;
+
 pub mod call;
 pub mod conn;
 pub mod dave;

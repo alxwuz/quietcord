@@ -4726,6 +4726,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "ui",
+ "voice",
  "windows",
  "windows-sys 0.101.0",
 ]

@@ -185,7 +185,7 @@ async fn connect(
     let cfg = Config {
         token,
         url: std::env::var("QUIETCORD_GATEWAY").unwrap_or_else(|_| gateway::GATEWAY_URL.into()),
-        connector: Some(Connector::Rustls(tls)),
+        connector: Some(Connector::Rustls(tls.clone())),
     };
     let (mut intents, sink) = match ui {
         Some((handle, rx)) => {
@@ -199,6 +199,7 @@ async fn connect(
     let console = sink.is_none();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (mut s, mut done) = session::Session::new(rest, cmd_tx, sink);
+    s.set_voice_connector(voice::Connector::Rustls(tls));
     let (tx, mut rx) = mpsc::channel(64);
     let mut gw = tokio::spawn(gateway::run(cfg, tx, cmd_rx));
     println!("Connecting…");

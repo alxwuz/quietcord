@@ -16,6 +16,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["raw_value"] }
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "signal", "sync", "time"] }
 ui = { version = "0.1.0", path = "../ui" }
+voice = { version = "0.1.0", path = "../voice" }
 
 [target."cfg(windows)".dependencies]
 # Same version the window's accessibility layer already builds; used for WIC image decoding.

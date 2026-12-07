@@ -144,6 +144,15 @@ pub struct EmbedCard {
     pub footer: String,
 }
 
+/// The voice panel: which channel, how the connection is doing, and whether it is end-to-end encrypted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceRow {
+    pub title: String,
+    /// "Connecting…", "Voice Connected", "Reconnecting…"
+    pub status: String,
+    pub encrypted: bool,
+}
+
 /// One reaction under a message; clicking it toggles your own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReactionChip {
@@ -208,6 +217,8 @@ pub enum Update {
     Batch(Vec<Update>),
     /// Whether you may send in the open channel (false disables the composer).
     CanSend(bool),
+    /// The voice panel above the user panel; `None` hides it (not in a call).
+    Voice(Option<VoiceRow>),
     Status(String),
     /// A requested image as (width, height, RGBA bytes); `None` if it could not be loaded.
     Image {
@@ -244,6 +255,9 @@ pub enum Intent {
     MembersScrolled(usize),
     OpenProfile(u64),
     CloseProfile,
+    /// A voice channel was clicked.
+    JoinVoice(u64),
+    LeaveVoice,
     /// "online", "idle", "dnd" or "invisible".
     SetStatus(String),
     /// A row on screen shows this image; `width`×`height` physical pixels. Asked once per URL.
@@ -490,6 +504,8 @@ struct Meta {
 struct Ids {
     guilds: Vec<u64>,
     channels: Vec<Option<u64>>,
+    /// Same rows as `channels`: true for voice channels (a click joins voice).
+    voice_rows: Vec<bool>,
     selected_guild: Option<u64>,
     metas: Vec<Meta>,
     reply_to: Option<u64>,
@@ -751,7 +767,11 @@ fn apply(w: &MainWindow, u: Update) {
                     status: c.status.map_or(-1, status_int),
                 })
                 .collect();
-            IDS.with(|i| i.borrow_mut().channels = rows.iter().map(|c| c.id).collect());
+            IDS.with(|i| {
+                let mut i = i.borrow_mut();
+                i.channels = rows.iter().map(|c| c.id).collect();
+                i.voice_rows = rows.iter().map(|c| c.kind == ChannelKind::Voice).collect();
+            });
             w.set_side_title(title.into());
             if let Some(m) = sync(&w.get_channels(), items) {
                 w.set_channels(m);
@@ -764,6 +784,15 @@ fn apply(w: &MainWindow, u: Update) {
         }
         Update::Batch(list) => list.into_iter().for_each(|u| apply(w, u)),
         Update::CanSend(b) => w.set_can_send(b),
+        Update::Voice(v) => match v {
+            Some(v) => {
+                w.set_voice_title(v.title.into());
+                w.set_voice_status(v.status.into());
+                w.set_voice_encrypted(v.encrypted);
+                w.set_in_voice(true);
+            }
+            None => w.set_in_voice(false),
+        },
         Update::Status(s) => w.set_status(s.into()),
         Update::Image { url, pixels } => image_arrived(w, url, pixels),
     }
@@ -884,11 +913,16 @@ fn wire(w: &MainWindow, on_intent: Rc<dyn Fn(Intent)>) {
     });
     let (f, wk) = (on_intent.clone(), w.as_weak());
     w.on_channel_clicked(move |i| {
-        if let Some(Some(id)) = IDS.with(|s| {
-            usize::try_from(i)
-                .ok()
-                .and_then(|i| s.borrow().channels.get(i).copied())
-        }) {
+        let hit = IDS.with(|s| {
+            let s = s.borrow();
+            let i = usize::try_from(i).ok()?;
+            Some((s.channels.get(i).copied().flatten()?, s.voice_rows.get(i) == Some(&true)))
+        });
+        if let Some((id, voice)) = hit {
+            if voice {
+                f(Intent::JoinVoice(id));
+                return;
+            }
             f(Intent::SelectChannel(id));
             // Only on a user's click: a focused text input arms the platform's caret-blink timer.
             if let Some(w) = wk.upgrade() {
@@ -1086,6 +1120,8 @@ fn wire(w: &MainWindow, on_intent: Rc<dyn Fn(Intent)>) {
     });
     let f = on_intent.clone();
     w.on_close_profile(move || f(Intent::CloseProfile));
+    let f = on_intent.clone();
+    w.on_leave_voice(move || f(Intent::LeaveVoice));
     let f = on_intent.clone();
     w.on_set_status(move |s| f(Intent::SetStatus(s.to_string())));
     w.on_open_link(move |l| on_intent(Intent::OpenLink(l.to_string())));

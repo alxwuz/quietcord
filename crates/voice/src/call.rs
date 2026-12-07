@@ -82,6 +82,8 @@ pub async fn run(
     let mut buf = vec![0u8; 2048];
     let mut out = Vec::with_capacity(1500);
     let mut keepalive = interval_at(Instant::now() + KEEPALIVE_EVERY, KEEPALIVE_EVERY);
+    // Trace only: (user, decrypted?) pairs already reported.
+    let mut heard: std::collections::HashSet<(u64, bool)> = std::collections::HashSet::new();
 
     loop {
         tokio::select! {
@@ -91,10 +93,14 @@ pub async fn run(
                 let m = match ev {
                     Event::Msg(m) => m,
                     Event::Reconnecting { .. } => {
+                        if model::trace::enabled() { eprintln!("[voice] reconnecting"); }
                         let _ = events.try_send(CallEvent::Reconnecting);
                         continue;
                     }
                 };
+                if model::trace::enabled() {
+                    eprintln!("[voice] <- {}", describe(&m));
+                }
                 match &m {
                     Incoming::Ready { ssrc, ip, port, .. } => {
                         match open_media(*ssrc, ip, *port).await {
@@ -123,7 +129,16 @@ pub async fn run(
                     _ => {}
                 }
                 for o in dave.handle(&m) {
+                    if model::trace::enabled() {
+                        match &o {
+                            Out::Text(t) => eprintln!("[voice] -> {t}"),
+                            Out::Binary(b) => eprintln!("[voice] -> binary op {} ({} bytes)", b.first().copied().unwrap_or(0), b.len()),
+                        }
+                    }
                     let _ = otx.send(o);
+                }
+                if model::trace::enabled() && matches!(m, Incoming::ExecuteTransition { .. } | Incoming::Welcome { .. }) {
+                    eprintln!("[voice] dave version {}, privacy code {:?}", dave.version(), dave.privacy_code());
                 }
             }
             got = recv(&media, &mut buf) => {
@@ -135,7 +150,14 @@ pub async fn run(
                 if p.payload == SILENCE {
                     continue;
                 }
-                if let Some(opus) = dave.decrypt(uid, p.payload) {
+                let plain = dave.decrypt(uid, p.payload);
+                if model::trace::enabled() && heard.insert((uid, plain.is_some())) {
+                    match &plain {
+                        Some(f) => eprintln!("[voice] first audio from {uid}: {} -> {} bytes (decrypted)", p.payload.len(), f.len()),
+                        None => eprintln!("[voice] first undecryptable frame from {uid} ({} bytes)", p.payload.len()),
+                    }
+                }
+                if let Some(opus) = plain {
                     let _ = events.try_send(CallEvent::Audio { user_id: uid, sequence: p.sequence, opus });
                 }
             }
@@ -174,6 +196,20 @@ pub async fn run(
                 }
             }
         }
+    }
+}
+
+/// One trace line per gateway message: no key material, binary payloads by size.
+fn describe(m: &Incoming) -> String {
+    match m {
+        Incoming::SessionDescription { mode, dave_protocol_version, .. } => {
+            format!("SessionDescription mode={mode} dave={dave_protocol_version}")
+        }
+        Incoming::ExternalSender(b) => format!("ExternalSender ({} bytes)", b.len()),
+        Incoming::Proposals { operation_type, data } => format!("Proposals op={operation_type} ({} bytes)", data.len()),
+        Incoming::AnnounceCommit { transition_id, commit } => format!("AnnounceCommit tid={transition_id} ({} bytes)", commit.len()),
+        Incoming::Welcome { transition_id, welcome } => format!("Welcome tid={transition_id} ({} bytes)", welcome.len()),
+        other => format!("{other:?}"),
     }
 }
 

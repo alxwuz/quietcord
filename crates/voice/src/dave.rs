@@ -33,6 +33,12 @@ pub struct Dave {
 /// Seconds unencrypted frames stay acceptable after a downgrade (the spec keeps old keys 10 s).
 const PASSTHROUGH_WINDOW: u32 = 10;
 
+fn trace(msg: &str) {
+    if model::trace::enabled() {
+        eprintln!("[dave] {msg}");
+    }
+}
+
 impl Dave {
     pub fn new(user_id: u64, channel_id: u64) -> Self {
         Self {
@@ -90,7 +96,11 @@ impl Dave {
                 let Some(s) = &mut self.session else { return vec![] };
                 match s.process_proposals(op, data, Some(&members)) {
                     Ok(Some(cw)) => vec![Out::Binary(proto::commit_welcome(&cw.commit, cw.welcome.as_deref()))],
-                    Ok(None) | Err(_) => vec![],
+                    Ok(None) => vec![],
+                    Err(e) => {
+                        trace(&format!("proposals rejected: {e:?}"));
+                        vec![]
+                    }
                 }
             }
             Incoming::AnnounceCommit { transition_id, commit } => {
@@ -98,7 +108,10 @@ impl Dave {
                 match ok {
                     Some(Ok(true)) => self.stage(*transition_id),
                     Some(Ok(false)) | None => vec![], // not for our group state: ignored, per davey
-                    Some(Err(_)) => self.invalid(*transition_id),
+                    Some(Err(e)) => {
+                        trace(&format!("commit rejected: {e:?}"));
+                        self.invalid(*transition_id)
+                    }
                 }
             }
             Incoming::Welcome { transition_id, welcome } => {
@@ -106,7 +119,10 @@ impl Dave {
                 let ok = self.session.as_mut().map(|s| s.process_welcome(welcome, Some(&members)));
                 match ok {
                     Some(Ok(())) => self.stage(*transition_id),
-                    Some(Err(_)) => self.invalid(*transition_id),
+                    Some(Err(e)) => {
+                        trace(&format!("welcome rejected: {e:?}"));
+                        self.invalid(*transition_id)
+                    }
                     None => vec![],
                 }
             }
