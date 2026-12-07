@@ -429,6 +429,14 @@ unit's payload; `davey` implements this (`encrypt(MediaType::VIDEO, Codec::H264,
   `MF_E_TRANSFORM_STREAM_CHANGE`). Low-latency mode on (note: the decoder takes it as `VT_UI4`, not `VT_BOOL`).
 * Scale/convert: Video Processor MFT (NV12 → RGB32 at the tile size; D3D11-accelerated).
 
+**Live probe (2026-12-07, DM call, other side on the official client with camera on).** Voice still works with
+`video: true`, streams and codecs in the handshake. After our op 12 (camera off), the server sends op 12 for the
+other user (`video_ssrc` = audio + 1) and their video reaches us: payload type 103 = H.264 as offered, first packet
+a STAP-A with SPS/PPS (`78 00 12 67`, clear under DAVE), RTX on its own ssrc (audio + 2) with type 104, and
+padding/probe packets with type 96 on the RTX ssrc. Header extensions on every video packet (one-byte form):
+id 3 len 3 (`22 9f f8`, abs-send-time-like), **id 2 len 3 (`00 16 da`, taken as the playout delay)**, id 5 len 2
+(transport-wide sequence number). Our camera packets will copy this layout.
+
 **Display: the open decision.** The software renderer cannot show GPU textures (Slint can import OpenGL or
 wgpu textures only with a GPU renderer, i.e. a whole-window renderer change). Options:
 1. **CPU frames (Slint examples' way):** decode → scale to the tile's on-screen size → BGRA

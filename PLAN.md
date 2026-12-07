@@ -158,6 +158,22 @@ New crate `media`.
 - Local config file next to the token in `%APPDATA%\quietcord`.
 - Decide here whether search/offline history justifies the SQLite `cache` crate.
 
+## 9b. UI overhaul (owner request, 2026-12-07: "make the UI much better")
+
+A visual-quality pass over everything built so far, measured like any milestone (idle must not regress:
+software renderer, no animations that tick while idle, hover states only on input).
+- Message list: grouping of consecutive messages by author (one avatar + name per group, compact follow-ups),
+  hover timestamps, day separators, proper reply previews, embeds and attachments aligned to the text column.
+- Spacing and type scale: one consistent spacing grid, font sizes and weights; truncation everywhere.
+- Server rail: icon pills with selected/hover morph, unread pips, mention badges, separators, DM button.
+- Channel list: category collapse, voice channels listing who is in them (with speaking rings), selected/unread
+  states; DM list with avatars and presence.
+- Composer: rounded input, attachment chips, reply/edit banners, emoji/attach buttons with drawn icons.
+- Voice panel and user panel: avatar, status, mute/deafen/settings with drawn icons; connected-call card.
+- Member list and profile card: banners/accent colours, role colours, cleaner sections.
+- Icons: one drawn icon set (no font glyphs), consistent sizes and colours.
+Also fix: Reply is offered on system messages (Discord refuses it: "Cannot reply to a system message").
+
 ## 10. Backlog (deferred, tracked)
 
 Messaging: emoji picker (button only toggles 👍), custom emoji and sticker images, message search and jump,
