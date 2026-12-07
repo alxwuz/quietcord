@@ -381,6 +381,69 @@ Order of work once the dependencies are approved: voice gateway + UDP + transpor
 voice server; DAVE session wiring (fake server replays recorded op 25-30 sequences); WASAPI event-driven
 capture/render threads (created on join, joined on leave); UI (join, connected panel, speaking dots).
 
+### Camera video (M6 research, 2026-12-07)
+
+Sources: the community user-API docs (Userdoccers, "Voice Connections": Video, Simulcasting, Streams);
+the official voice docs and opcode table (which say almost nothing about video); Microsoft Learn (H.264
+encoder and decoder MFTs, asynchronous MFTs, MFTEnumEx, capture device enumeration and format selection,
+Video Processor MFT, `CODECAPI_AVLowLatencyMode`); Slint 1.19 docs, examples and maintainer discussions on
+video. Items marked *(community)* are reverse-engineered; *(verify live)* means no source states it.
+
+**Signalling *(community)*.**
+* Identify may carry `video: true` and `streams: [{type:"video", rid:"100", quality:100}, ...]`; Ready returns
+  `streams` with an `ssrc` / `rtx_ssrc` per rid (inactive until used).
+* Op 12 Video (client → server) `{audio_ssrc, video_ssrc, rtx_ssrc, streams:[{type, rid, ssrc, rtx_ssrc,
+  active, quality, max_bitrate, max_framerate, max_resolution:{type:"fixed"|"source", width, height}}]}` must be
+  sent before sending *or receiving* video, else the server disconnects with an invalid-SSRC error.
+  The server sends op 12 per user with video (their ssrcs), at connect and on change.
+* Select Protocol takes `codecs: [{name, type, priority (multiple of 1000), payload_type, rtx_payload_type,
+  encode, decode}]` (example: opus 120; H264 103 / RTX 104; AV1 101 / 102, decode only). Session Description
+  then names `video_codec` (and may set `keyframe_interval` in ms). If no client lists video codecs, H264.
+* Op 15 Media Sink Wants: `{ssrc: quality 0-100, "any": default}` to request, lower or pause each incoming stream;
+  the server may send op 15 to tell us what to send.
+* Ops 18 (client flags) and 20 (client platform) are informational; we already ignore them.
+
+**RTP.** H.264 over RTP per RFC 6184 (90 kHz clock, single NAL units and FU-A fragments, marker bit on a frame's
+last packet). Discord "expects a playout delay RTP extension header on every video packet" (official); the
+extension id is not documented *(verify live: our transport layer already decrypts incoming video, so official
+clients' packets show their header extensions in the clear)*. The `rtpsize` transport encryption is the same
+as for audio (*community* for video). RTCP Sender Reports every ~5 s are expected (official); PLI/FIR/NACK
+behaviour is undocumented *(verify live)*. RTX and simulcast are optional: start with one stream (rid "100"),
+no RTX.
+
+**DAVE for video.** Required for every call. The spec keeps H.264 NAL headers clear and encrypts each VCL NAL
+unit's payload; `davey` implements this (`encrypt(MediaType::VIDEO, Codec::H264, frame)`, start-code-safe).
+
+**Media Foundation (no new crate: more `windows` features).**
+* Camera: `MFEnumDeviceSources` (video-capture GUID) → `IMFMediaSource` → source reader; pick a native type
+  at the target size and `MF_MT_FRAME_RATE` within the device's range (some devices list each type twice:
+  prefer `FORMAT_VideoInfo2`); let the reader convert to NV12. Apps should handle the Windows camera privacy
+  setting being off.
+* Encode: `MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, HARDWARE | SORTANDFILTER, NV12 → H264)`; hardware MFTs are
+  asynchronous (`MF_TRANSFORM_ASYNC_UNLOCK`, then one `ProcessInput` per `METransformNeedInput`, one
+  `ProcessOutput` per `METransformHaveOutput`). Fallback: Microsoft's software H.264 encoder (sync).
+  Settings: output type before input type; Baseline profile, `CODECAPI_AVLowLatencyMode` = true (one frame in,
+  one out, no reordering), CBR with `CODECAPI_AVEncCommonMeanBitRate`, `CODECAPI_AVEncVideoForceKeyFrame` for
+  keyframes on demand, B-frames 0.
+* Decode: H.264 decoder MFT (Annex B input, NV12 output; DXVA via a D3D manager when available; renegotiate on
+  `MF_E_TRANSFORM_STREAM_CHANGE`). Low-latency mode on (note: the decoder takes it as `VT_UI4`, not `VT_BOOL`).
+* Scale/convert: Video Processor MFT (NV12 → RGB32 at the tile size; D3D11-accelerated).
+
+**Display: the open decision.** The software renderer cannot show GPU textures (Slint can import OpenGL or
+wgpu textures only with a GPU renderer, i.e. a whole-window renderer change). Options:
+1. **CPU frames (Slint examples' way):** decode → scale to the tile's on-screen size → BGRA
+   `SharedPixelBuffer` built on a worker thread → `Image` property via the event loop. One copy per tile per
+   frame; at a 320×180 tile that is ~230 KB × 30/s. Keeps the software renderer.
+2. **Child HWND with a D3D11 swap chain per tile:** frames stay on the GPU, but Slint has no native-child
+   support (z-order, layout sync, DPI, popups over video are ours to solve).
+3. **Switch the window to a GPU renderer** (skia/femtovg) and import textures: affects idle cost of the whole app,
+   which M2 measured as worse.
+Proposal: build 1, measure CPU and memory in a call against the 150 MB budget, and only prototype 2 if it misses.
+
+**Sending profile (proposal).** 640×360 at 30 fps, ~800 kbps CBR, keyframe every 2 s and on PLI; no simulcast;
+H.264 only (advertise H264 encode+decode, opus). Receive H.264 only at first: other codecs simply are not
+negotiated while we are in the call, since the server picks among all clients' codecs *(verify live)*.
+
 ## 8. Known unverified items
 
 Checked against a real account from a home connection on 2026-12-07 (Windows 11, 10 servers, 40 DMs).
