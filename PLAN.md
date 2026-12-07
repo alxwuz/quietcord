@@ -70,9 +70,16 @@ target\release\quietcord.exe             # the window
 
 Still open:
 
-- [ ] Refresh build number / versions in `crates/model/src/props.rs` (`400000` is a placeholder) from the current official client.
-- [ ] Visible channels match the official client in every server; read-only channels show a disabled composer.
-- [ ] `MESSAGE_UPDATE` and typing `member` shapes (capture with the trace on).
+- [x] `CLIENT_VERSION` (1.0.9271, updater manifest) and `CLIENT_BUILD_NUMBER` (686755, web bundles) refreshed
+  2026-12-07; sources are in `props.rs`.
+- [ ] `NATIVE_BUILD_NUMBER`, `ELECTRON_VERSION`, `CHROME_VERSION`: still old guesses; need a PC with the official
+  desktop client installed (read its user agent / super properties).
+- [x] Read-only channels: the composer is disabled with the official wording and no typing is sent
+  (`Store::can_send`, same permission code as visibility).
+- [ ] Visible channels match the official client in every server (channels under hidden categories fixed;
+  a per-server side-by-side comparison is still to do).
+- [x] `MESSAGE_UPDATE` (full message object) and `TYPING_START` (DMs: only `channel_id`/`user_id`/`timestamp`,
+  no `member`; name now taken from the DM's recipients) verified from traces.
 - [ ] Long scroll-back sessions: watch for scroll drift.
 - [ ] WebP thumbnails on Windows 10.
 

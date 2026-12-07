@@ -7,9 +7,16 @@
 use base64::Engine;
 use serde_json::json;
 
-// shortcut: hardcoded build identifiers, unverified for the current release; refresh from the official client before every release.
-pub const CLIENT_VERSION: &str = "1.0.9200";
-pub const CLIENT_BUILD_NUMBER: u64 = 400000;
+// Refresh before every release. Last checked 2026-12-07:
+// - CLIENT_VERSION: the desktop host version from the updater manifest,
+//   https://updates.discord.com/distributions/app/manifests/latest?channel=stable&platform=win&arch=x64
+//   (`full.host_version`). The old /api/updates/stable endpoint is frozen at 0.0.311 and must not be used.
+// - CLIENT_BUILD_NUMBER: `buildNumber` in the web client's bundles on https://discord.com/app
+//   (the sentry and web entry scripts both carry it).
+// shortcut: NATIVE_BUILD_NUMBER, ELECTRON_VERSION and CHROME_VERSION are NOT verified: they need an installed
+// official desktop client (read its user agent / super properties), which the checking machine did not have.
+pub const CLIENT_VERSION: &str = "1.0.9271";
+pub const CLIENT_BUILD_NUMBER: u64 = 686755;
 pub const NATIVE_BUILD_NUMBER: u64 = 65000;
 pub const ELECTRON_VERSION: &str = "35.3.0";
 pub const CHROME_VERSION: &str = "134.0.6998.205";

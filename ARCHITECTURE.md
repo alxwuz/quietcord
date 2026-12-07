@@ -318,16 +318,16 @@ like these; `cargo run -p model --example parse_ready -- <dump>` parses a READY 
 | `GET /users/{id}/profile` | 200; `user_profile.bio` / `.pronouns` present as read. |
 | Upload by direct multipart | Works for a user account (1.5 MB JPEG); no need for the cloud-upload flow yet. |
 | Media proxy `width`/`height`, WebP via WIC (Windows 11) | Thumbnails load; `images-ext-*.discordapp.net` embeds return WebP and decode. |
-| Message shapes, reactions | `MESSAGE_CREATE/DELETE`, `MESSAGE_REACTION_ADD/REMOVE` parse; reaction toggles return 204. |
+| Message shapes, reactions | `MESSAGE_CREATE/UPDATE/DELETE`, `MESSAGE_REACTION_ADD/REMOVE` parse (`MESSAGE_UPDATE` carries the full message); reaction toggles return 204. System messages (type 1 group add, 3 call, ...) arrive with empty `content`. |
+| `TYPING_START` | In DMs only `channel_id`, `user_id`, `timestamp` (no `member`, no `guild_id`); the name comes from the DM's recipients. |
 | Fonts | ↩ and 🗑 rendered as nothing on a real machine (👍 renders); reply, edit and delete are now drawn as paths (`Icons` in `app.slint`). |
 
 ### Still unverified
 
 | Item | Risk | Action |
 |---|---|---|
-| `CLIENT_BUILD_NUMBER` and versions in `model/src/props.rs` | `400000` is a placeholder; stale values are an anti-abuse signal | Refresh from the current official client before a release |
+| `NATIVE_BUILD_NUMBER`, `ELECTRON_VERSION`, `CHROME_VERSION` in `model/src/props.rs` | Old guesses; stale values are an anti-abuse signal. (`CLIENT_VERSION` 1.0.9271 and `CLIENT_BUILD_NUMBER` 686755 were refreshed 2026-12-07 from the updater manifest and the web bundles; sources in `props.rs`) | Read from an installed official desktop client before a release |
 | Fixtures in `crates/gateway/tests/fixtures` | Synthetic | Real READY dumps hold private data (names, ids, DMs); the `live_ready_shape` test copies the verified structure with invented values instead |
-| Permission algorithm | Found live: channels you can see under a category you cannot see were dropped with the category (20 in one server); now listed under its header, like the official client. Read-only channels are still only caught by the server's 403 | Compare visible channels with the official client per server |
+| Permission algorithm | Found live: channels you can see under a category you cannot see were dropped with the category (20 in one server); now listed under its header, like the official client. Read-only channels now disable the composer (`Store::can_send`) | Compare visible channels with the official client per server |
 | Message list scrolling on long sessions | Basic use fine on real data | Watch for drift in long scroll-back |
 | WebP via WIC on Windows 10 | Only Windows 11 checked | Check on Windows 10 |
-| `MESSAGE_UPDATE`, typing `member` shape | Not captured in the trace session | Check with the trace on |

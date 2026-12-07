@@ -206,6 +206,8 @@ pub enum Update {
     SelectedGuild(Option<u64>),
     /// Several updates applied in order with one wake-up of the UI thread.
     Batch(Vec<Update>),
+    /// Whether you may send in the open channel (false disables the composer).
+    CanSend(bool),
     Status(String),
     /// A requested image as (width, height, RGBA bytes); `None` if it could not be loaded.
     Image {
@@ -761,6 +763,7 @@ fn apply(w: &MainWindow, u: Update) {
             w.set_home_selected(g.is_none());
         }
         Update::Batch(list) => list.into_iter().for_each(|u| apply(w, u)),
+        Update::CanSend(b) => w.set_can_send(b),
         Update::Status(s) => w.set_status(s.into()),
         Update::Image { url, pixels } => image_arrived(w, url, pixels),
     }

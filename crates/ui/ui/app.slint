@@ -398,6 +398,8 @@ export component MainWindow inherits Window {
     in property <string> notice;
     // the file to send with the next message, as "📎 name (size)", or empty
     in property <string> attachment;
+    // false in a channel where you lack SEND_MESSAGES: the composer is disabled, as in the official client
+    in property <bool> can-send: true;
     callback attach;
     callback clear-attachment;
     callback need-image(string, int, int);
@@ -574,13 +576,19 @@ export component MainWindow inherits Window {
                             }
                             HorizontalLayout {
                             spacing: 8px;
-                            VerticalLayout { alignment: start; Action { label: "Attach a file"; glyph: "+"; clicked => { root.attach(); } } }
+                            if root.can-send: VerticalLayout { alignment: start; Action { label: "Attach a file"; glyph: "+"; clicked => { root.attach(); } } }
                             Rectangle {
                                 height: min(max(input.preferred-height, 24px), 140px);
                                 clip: true;
-                                if input.text == "": Text { text: "Message"; color: Theme.muted; font-size: 15px; width: parent.width; horizontal-alignment: left; vertical-alignment: center; }
+                                if input.text == "": Text {
+                                    text: root.can-send ? "Message" : "You do not have permission to send messages in this channel.";
+                                    color: Theme.muted; font-size: 15px; width: parent.width; horizontal-alignment: left; vertical-alignment: center;
+                                    overflow: elide;
+                                }
                                 FocusScope {
+                                    enabled: root.can-send;
                                     capture-key-pressed(e) => {
+                                        if !root.can-send { return EventResult.accept; }
                                         if e.text == Key.Return && !e.modifiers.shift { root.send(input.text); return EventResult.accept; }
                                         if e.text == Key.Escape && root.banner-kind != 0 { root.cancel-banner(); return EventResult.accept; }
                                         if e.text == Key.UpArrow && input.text == "" { root.edit-last(); return EventResult.accept; }
@@ -590,6 +598,8 @@ export component MainWindow inherits Window {
                                         width: parent.width;
                                         wrap: word-wrap;
                                         single-line: false;
+                                        enabled: root.can-send;
+                                        read-only: !root.can-send;
                                         color: Theme.text;
                                         font-size: 15px;
                                         accessible-label: "Message";

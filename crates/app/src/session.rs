@@ -79,6 +79,8 @@ pub struct Session {
     image_jobs: Arc<tokio::sync::Semaphore>,
     /// What `refresh` last sent.
     shown: std::cell::RefCell<Option<Shown>>,
+    /// Whether the open channel allows sending (no typing notices otherwise).
+    can_send: bool,
 }
 
 pub fn describe(e: &rest::Error) -> String {
@@ -130,6 +132,7 @@ impl Session {
             auto_open,
             image_jobs: Arc::new(tokio::sync::Semaphore::new(IMAGE_JOBS)),
             shown: std::cell::RefCell::new(None),
+            can_send: true,
         };
         (s, rx)
     }
@@ -225,6 +228,9 @@ impl Session {
         } else {
             format!("# {title}")
         })));
+        // Found live: sending (and typing) in a read-only channel only failed with a 403.
+        self.can_send = self.store.can_send(self.guild, c);
+        self.emit(ui::Update::CanSend(self.can_send));
         self.fetch(c, None);
         self.subscribe_members(c, true);
     }
@@ -372,7 +378,9 @@ impl Session {
                 }
             }
             ui::Intent::Typing => {
-                let Some(channel) = self.channel else { return };
+                let Some(channel) = self.channel.filter(|_| self.can_send) else {
+                    return;
+                };
                 let now = Instant::now();
                 if self
                     .typing_sent

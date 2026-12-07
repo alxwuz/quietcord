@@ -2,8 +2,8 @@
 
 A lightweight native Windows Discord client in Rust. See [PLAN.md](PLAN.md) for status and what's next, [ARCHITECTURE.md](ARCHITECTURE.md) for decisions.
 
-**Status: milestone 1.** A console client that logs in, connects to the
-gateway and stays connected (resume, reconnect, backoff). No UI yet.
+**Status: milestones 1-4 done and checked against a real account** (window with servers, channels,
+DMs, messages, embeds, reactions, member list, presence, profiles, images, uploads). Voice is next.
 
 > Third-party clients are against Discord's Terms of Service. Use an account you can afford to lose.
 
@@ -18,7 +18,8 @@ cargo build --release      # target\release\quietcord.exe, statically linked CRT
 ```powershell
 quietcord qr       # log in by scanning a QR code with the Discord phone app
 quietcord login    # or paste a token (input hidden)
-quietcord          # connect; prints READY, then reconnect and resume events
+quietcord          # open the window
+quietcord console  # connect without a window and print events
 quietcord logout   # delete the stored token
 ```
 

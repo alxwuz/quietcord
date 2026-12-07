@@ -486,6 +486,20 @@ impl Store {
         out
     }
 
+    /// Whether you may post in a channel (DMs: always; the server still has the last word).
+    pub fn can_send(&self, guild: Option<u64>, channel: u64) -> bool {
+        let Some(gid) = guild else { return true };
+        let (Some(g), Some(c)) = (
+            self.guilds.iter().find(|g| g.id == gid),
+            self.channel(guild, channel),
+        ) else {
+            return true; // unknown: let the server decide rather than block
+        };
+        let roles = self.my_roles.get(&gid).map_or(&[][..], |v| v);
+        compute_permissions(g, self.me, roles, Some(c))
+            .has(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES)
+    }
+
     pub fn unread(&self, channel: &Channel) -> Unread {
         let mentions = self.mentions.get(&channel.id).copied().unwrap_or(0);
         let newer = channel.last_message_id.unwrap_or(0)
@@ -867,6 +881,17 @@ impl Store {
                     .find(|e| e.msg.author.id == t.user_id)
                     .map(|e| e.msg.author.display_name().to_string())
             })
+            // Verified live: DM typing carries only channel_id/user_id/timestamp (no member);
+            // the DM's recipients know the name even when they have not posted recently.
+            .or_else(|| {
+                self.dms
+                    .iter()
+                    .find(|c| c.id == t.channel_id)?
+                    .recipients
+                    .iter()
+                    .find(|r| r.id == t.user_id)
+                    .map(|r| r.global_name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| r.username.clone()))
+            })
             .unwrap_or_else(|| "Someone".into());
         let new = self
             .typing
@@ -1093,6 +1118,30 @@ mod tests {
                 ), // text before voice; secret + empty category hidden
             ]
         );
+    }
+
+    /// Found live: read-only channels let you type and only failed with a 403 on send.
+    #[test]
+    fn can_send_follows_permissions() {
+        let mut r = ready();
+        let deny_send: model::guild::Overwrite =
+            serde_json::from_str(r#"{"id":"100","type":0,"allow":"0","deny":"2048"}"#).unwrap();
+        r.guilds[0].channels[4].permission_overwrites.push(deny_send); // "loose" becomes read-only
+        let mut s = Store::default();
+        s.apply_ready(r);
+        assert!(s.can_send(Some(G), 11), "@everyone may send in general");
+        assert!(!s.can_send(Some(G), 14), "read-only channel");
+        assert!(!s.can_send(Some(G), 13), "cannot even see it");
+        assert!(s.can_send(None, 20), "DMs");
+    }
+
+    /// Live DM typing has no `member`: the name comes from the DM's recipients.
+    #[test]
+    fn dm_typing_named_from_recipients() {
+        let mut s = store();
+        s.open(20, None);
+        s.dispatch("TYPING_START", r#"{"channel_id":"20","user_id":"2","timestamp":1796600000}"#);
+        assert_eq!(s.typing_names(), ["bob"]);
     }
 
     /// Found live: channels you can see under a category you cannot see were dropped with it;
