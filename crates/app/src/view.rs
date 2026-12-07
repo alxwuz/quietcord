@@ -80,9 +80,16 @@ pub fn guild_rows(s: &Store) -> Vec<GuildRow> {
                 name: g.name().to_owned(),
                 unread: u.unread,
                 mentions: u.mentions,
+                icon: guild_icon_url(g.id, g.icon()),
             }
         })
         .collect()
+}
+
+/// Server icon at 96 px (48 logical px at up to 2x). Animated (`a_`) icons come as their first frame.
+fn guild_icon_url(id: u64, hash: Option<&str>) -> String {
+    hash.map(|h| format!("{}/icons/{id}/{h}.png?size=96", cdn()))
+        .unwrap_or_default()
 }
 
 /// Sidebar title and rows for a guild, or for the DM list when `guild` is `None`.
@@ -419,7 +426,8 @@ mod tests {
                 id: 100,
                 name: "G".into(),
                 unread: true,
-                mentions: 3
+                mentions: 3,
+                icon: String::new(),
             }]
         );
         let (title, rows) = channel_rows(&s, Some(100));

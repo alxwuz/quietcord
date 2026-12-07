@@ -20,6 +20,8 @@ pub struct GuildRow {
     pub name: String,
     pub unread: bool,
     pub mentions: u32,
+    /// Icon image URL, or empty (the initials are shown).
+    pub icon: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -295,6 +297,13 @@ fn image_arrived(w: &MainWindow, url: String, pixels: Option<(u32, u32, Vec<u8>)
     }
     if let Some(m) = IDS.with(|i| i.borrow().members.clone()) {
         m.set_avatar(&url, &img);
+    }
+    let guilds = w.get_guilds();
+    for i in 0..guilds.row_count() {
+        if let Some(mut g) = guilds.row_data(i).filter(|g| g.icon_url == url) {
+            g.icon = img.clone();
+            guilds.set_row_data(i, g);
+        }
     }
     let mut p = w.get_profile();
     if p.avatar_url == url {
@@ -658,6 +667,8 @@ fn apply(w: &MainWindow, u: Update) {
                     unread: g.unread,
                     mentions: g.mentions as i32,
                     selected: Some(g.id) == sel,
+                    icon: cached(&g.icon),
+                    icon_url: g.icon.as_str().into(),
                 })
                 .collect();
             IDS.with(|i| i.borrow_mut().guilds = rows.iter().map(|g| g.id).collect());

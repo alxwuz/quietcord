@@ -16,7 +16,7 @@ global Theme {
     out property <color> danger: #f23f42;
 }
 
-export struct GuildItem { name: string, initial: string, unread: bool, mentions: int, selected: bool }
+export struct GuildItem { name: string, initial: string, unread: bool, mentions: int, selected: bool, icon: image, icon-url: string }
 // kind: 0 category header, 1 text-like, 2 voice, 3 direct message
 // status: -1 none, 0 offline, 1 online, 2 idle, 3 do not disturb
 export struct ChannelItem { title: string, kind: int, unread: bool, mentions: int, selected: bool, status: int }
@@ -56,6 +56,7 @@ export struct ReactionItem { label: string, count: int, me: bool }
 global Icons {
     out property <string> reply: "M10 9V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z";
     out property <string> edit: "M3 17.25V21h3.75L17.8 9.94l-3.75-3.75L3 17.25zM20.7 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z";
+    out property <string> delete: "M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z";
 }
 
 component Icon inherits Path {
@@ -97,6 +98,12 @@ component Badge inherits Rectangle {
 component GuildButton inherits Rectangle {
     in property <GuildItem> item;
     callback clicked;
+    callback need-image(string, int, int);
+    function want() {
+        if item.icon-url != "" && item.icon.width == 0 { root.need-image(item.icon-url, round(48px / 1phx), round(48px / 1phx)); }
+    }
+    init => { want(); }
+    changed item => { want(); }
     height: 48px;
     width: 72px;
     accessible-role: button;
@@ -107,7 +114,9 @@ component GuildButton inherits Rectangle {
         width: 48px; height: 48px;
         background: item.selected || ta.has-hover ? Theme.accent : Theme.main;
         border-radius: item.selected || ta.has-hover ? 16px : 24px;
-        Text { text: item.initial; color: Theme.bright; font-size: 16px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+        clip: true;
+        if item.icon.width == 0: Text { text: item.initial; color: Theme.bright; font-size: 16px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+        if item.icon.width > 0: Image { width: parent.width; height: parent.height; source: item.icon; }
     }
     Badge { x: 44px; y: 30px; mentions: item.mentions; }
     ta := TouchArea { clicked => { root.clicked(); } }
@@ -276,7 +285,7 @@ component MessageRowView inherits TouchArea {
             Action { label: "Reply"; icon: Icons.reply; clicked => { root.reply(); } }
             Action { label: "Add reaction"; glyph: "👍"; clicked => { root.react(); } }
             if root.item.own: Action { label: "Edit message"; icon: Icons.edit; clicked => { root.edit(); } }
-            if root.item.own: Action { label: "Delete message"; glyph: "🗑"; clicked => { root.delete(); } }
+            if root.item.own: Action { label: "Delete message"; icon: Icons.delete; clicked => { root.delete(); } }
         }
     }
 }
@@ -404,7 +413,11 @@ export component MainWindow inherits Window {
                     home := TouchArea { clicked => { root.guild-clicked(-1); } }
                 }
                 ListView {
-                    for g[i] in root.guilds: GuildButton { item: g; clicked => { root.guild-clicked(i); } }
+                    for g[i] in root.guilds: GuildButton {
+                        item: g;
+                        clicked => { root.guild-clicked(i); }
+                        need-image(u, w, h) => { root.need-image(u, w, h); }
+                    }
                 }
             }
         }

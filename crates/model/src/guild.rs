@@ -193,6 +193,8 @@ pub struct GuildProps {
     pub name: String,
     #[serde(default, deserialize_with = "opt_snowflake")]
     pub owner_id: Option<u64>,
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -206,6 +208,9 @@ pub struct Guild {
     name: Option<String>,
     #[serde(default, deserialize_with = "opt_snowflake")]
     owner_id: Option<u64>,
+    /// Icon hash (verified live: top-level in the user READY), `None` = no icon.
+    #[serde(default)]
+    icon: Option<String>,
     #[serde(default)]
     pub channels: Vec<Channel>,
     #[serde(default)]
@@ -218,6 +223,12 @@ impl Guild {
     }
     pub fn owner_id(&self) -> Option<u64> {
         self.owner_id.or(self.properties.owner_id)
+    }
+    pub fn icon(&self) -> Option<&str> {
+        self.icon
+            .as_deref()
+            .or(self.properties.icon.as_deref())
+            .filter(|h| !h.is_empty())
     }
 }
 
@@ -456,9 +467,11 @@ mod tests {
             properties: GuildProps {
                 name: "g".into(),
                 owner_id: Some(owner),
+                icon: None,
             },
             name: None,
             owner_id: None,
+            icon: None,
             channels: vec![],
             roles: vec![
                 role(
@@ -493,7 +506,7 @@ mod tests {
         let mut r: Ready = serde_json::from_str(r#"{
             "user":{"id":"1","username":"me","global_name":null},
             "users":[{"id":"2","username":"pal","global_name":"Pal","discriminator":"0"}],
-            "guilds":[{"id":"100","name":"G","owner_id":"9","roles":[{"id":"100","permissions":"1024","colors":{}}],"channels":[]}],
+            "guilds":[{"id":"100","name":"G","owner_id":"9","icon":"abc","roles":[{"id":"100","permissions":"1024","colors":{}}],"channels":[]}],
             "private_channels":[{"id":"50","type":1,"recipient_ids":["2"],"last_message_id":"55"},
                                 {"id":"51","type":3,"recipient_ids":["2","3"]}],
             "read_state":[{"id":"50","last_message_id":"54","mention_count":2,"flags":0,"last_viewed":0}],
@@ -503,6 +516,7 @@ mod tests {
             "sessions":[{"session_id":"all","status":"dnd","activities":[],"client_info":{}}]
         }"#).unwrap();
         r.resolve_dm_recipients();
+        assert_eq!(r.guilds[0].icon(), Some("abc"));
         assert_eq!(r.private_channels[0].title(), "Pal");
         assert_eq!(r.private_channels[1].recipients.len(), 2, "unknown ids kept");
         assert_eq!((r.read_state.entries[0].id, r.read_state.entries[0].mention_count), (50, 2));

@@ -78,6 +78,7 @@ fn main() {
             name: "Rust Lang".into(),
             unread: true,
             mentions: 3,
+            icon: "icon:rust".into(),
         }]),
     );
     apply(
