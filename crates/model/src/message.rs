@@ -184,6 +184,39 @@ pub struct Message {
 }
 
 impl Message {
+    /// The line shown for a system message (group joins, calls, pins, boosts, ...), or `None` for a
+    /// normal message. Found live: these arrive with empty `content`, so they rendered as blank rows.
+    /// Plain text; the caller escapes it.
+    pub fn system_text(&self) -> Option<String> {
+        let who = self.author.display_name();
+        let target = self.mentions.first().map(|u| u.display_name());
+        let text = match self.kind {
+            // default, reply, slash command, context-menu command: ordinary messages
+            0 | 19 | 20 | 23 => return None,
+            1 => format!("{who} added {} to the group.", target.unwrap_or("someone")),
+            2 => match self.mentions.first() {
+                Some(u) if u.id != self.author.id => {
+                    format!("{who} removed {} from the group.", u.display_name())
+                }
+                _ => format!("{who} left the group."),
+            },
+            3 => format!("{who} started a call."),
+            4 => format!("{who} changed the channel name: {}", self.content),
+            5 => format!("{who} changed the channel icon."),
+            6 => format!("{who} pinned a message to this channel."),
+            7 => format!("{who} joined the server."),
+            8 => format!("{who} boosted the server!"),
+            9..=11 => format!("{who} boosted the server! It reached level {}.", self.kind - 8),
+            12 => format!("{who} added {} to this channel.", self.content),
+            18 => format!("{who} started a thread: {}", self.content),
+            _ if !self.content.is_empty() || !self.embeds.is_empty() || !self.attachments.is_empty() => {
+                return None; // an unknown kind that still carries something to show
+            }
+            k => format!("(system message of a kind this client does not show yet: {k})"),
+        };
+        Some(text)
+    }
+
     pub fn nonce_str(&self) -> Option<String> {
         match self.nonce.as_ref()? {
             serde_json::Value::String(s) => Some(s.clone()),
@@ -196,6 +229,28 @@ impl Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_messages() {
+        let m = |kind: u8, content: &str, mentions: &str| -> Message {
+            serde_json::from_str(&format!(
+                r#"{{"id":"1","channel_id":"2","type":{kind},"content":"{content}",
+                    "author":{{"id":"5","username":"al","global_name":"Al"}},"mentions":{mentions}}}"#
+            ))
+            .unwrap()
+        };
+        let bo = r#"[{"id":"6","username":"bo"}]"#;
+        assert_eq!(m(1, "", bo).system_text().as_deref(), Some("Al added bo to the group."));
+        assert_eq!(m(2, "", bo).system_text().as_deref(), Some("Al removed bo from the group."));
+        let me = r#"[{"id":"5","username":"al","global_name":"Al"}]"#;
+        assert_eq!(m(2, "", me).system_text().as_deref(), Some("Al left the group."));
+        assert_eq!(m(3, "", "[]").system_text().as_deref(), Some("Al started a call."));
+        assert_eq!(m(4, "chill", "[]").system_text().as_deref(), Some("Al changed the channel name: chill"));
+        assert_eq!(m(0, "hi", "[]").system_text(), None);
+        assert_eq!(m(19, "re", "[]").system_text(), None);
+        assert_eq!(m(99, "text", "[]").system_text(), None, "unknown kind with content shows the content");
+        assert!(m(67, "", "[]").system_text().unwrap().contains("67"));
+    }
 
     #[test]
     fn parses_reply_with_everything() {

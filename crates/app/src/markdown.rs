@@ -76,6 +76,13 @@ fn find(hay: &[char], needle: &[char], from: usize) -> Option<usize> {
 }
 
 /// One literal char, escaped when it is ASCII punctuation (the only characters CommonMark lets us escape).
+/// A whole line of literal text in italics (system messages): every punctuation character is
+/// escaped, so names cannot inject markup.
+pub fn italic(text: &str) -> String {
+    let body: String = text.chars().take(MAX_INPUT_CHARS).map(esc).collect();
+    format!("*{body}*")
+}
+
 fn esc(c: char) -> String {
     if c.is_ascii_punctuation() {
         format!("\\{c}")

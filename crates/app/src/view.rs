@@ -240,6 +240,7 @@ pub fn message_row(s: &Store, guild: Option<u64>, e: &Entry) -> ui::MessageRow {
             Kind::Role => guild.and_then(|g| s.role_name(g, id)).map(str::to_owned),
         }
     };
+    let system = m.system_text();
     let extras: Vec<String> = m
         .attachments
         .iter()
@@ -255,8 +256,11 @@ pub fn message_row(s: &Store, guild: Option<u64>, e: &Entry) -> ui::MessageRow {
         key: e.nonce.clone().unwrap_or_default(),
         author: m.author.display_name().to_owned(),
         time: clock::short(&m.timestamp),
-        body: markdown::render(&m.content, &names),
-        plain: markdown::plain(&m.content),
+        body: match &system {
+            Some(t) => markdown::italic(t),
+            None => markdown::render(&m.content, &names),
+        },
+        plain: system.clone().unwrap_or_else(|| markdown::plain(&m.content)),
         raw: m.content.clone(),
         reply: m
             .referenced_message
@@ -273,7 +277,8 @@ pub fn message_row(s: &Store, guild: Option<u64>, e: &Entry) -> ui::MessageRow {
             SendState::Failed => ui::SendState::Failed,
         },
         edited: m.edited_timestamp.is_some(),
-        own: m.author.id == s.me,
+        // System messages cannot be edited, so they get no own-message actions.
+        own: m.author.id == s.me && system.is_none(),
         avatar: avatar_url(&m.author, 64),
         thumb: thumb(m),
     }
