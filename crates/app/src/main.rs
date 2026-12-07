@@ -241,7 +241,9 @@ async fn connect(
                     }
                     "RESUMED" => println!("RESUMED"),
                     _ => {
-                        model::trace::save(&t, d.get().as_bytes()); // no-op unless QUIETCORD_TRACE is set
+                        // no-ops unless QUIETCORD_TRACE is set
+                        model::trace::event(&t, d.get().len());
+                        model::trace::save(&t, d.get().as_bytes());
                         let diffs = s.on_dispatch(&t, d.get());
                         if console {
                             diffs.iter().for_each(|d| println!("{d:?}"));

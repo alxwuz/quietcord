@@ -204,6 +204,8 @@ pub enum Update {
     },
     /// Which guild button is highlighted; `None` = the DM home button.
     SelectedGuild(Option<u64>),
+    /// Several updates applied in order with one wake-up of the UI thread.
+    Batch(Vec<Update>),
     Status(String),
     /// A requested image as (width, height, RGBA bytes); `None` if it could not be loaded.
     Image {
@@ -758,6 +760,7 @@ fn apply(w: &MainWindow, u: Update) {
             IDS.with(|i| i.borrow_mut().selected_guild = g);
             w.set_home_selected(g.is_none());
         }
+        Update::Batch(list) => list.into_iter().for_each(|u| apply(w, u)),
         Update::Status(s) => w.set_status(s.into()),
         Update::Image { url, pixels } => image_arrived(w, url, pixels),
     }

@@ -65,6 +65,13 @@ pub fn save(kind: &str, body: &[u8]) {
     let _ = std::fs::write(format!("{dir}/{name}-{n}.json"), text);
 }
 
+/// One stderr line per gateway dispatch (for counting what an idle client receives).
+pub fn event(t: &str, len: usize) {
+    if enabled() {
+        eprintln!("[trace] event {t} ({len} bytes)");
+    }
+}
+
 /// One stderr line per REST call (route, status, size); the body only for failures.
 pub fn rest(route: &str, status: u16, body: &[u8]) {
     if !enabled() {
